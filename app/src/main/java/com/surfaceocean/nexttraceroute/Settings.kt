@@ -43,12 +43,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -78,15 +78,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.godaddy.android.colorpicker.ClassicColorPicker
@@ -94,11 +98,91 @@ import com.godaddy.android.colorpicker.HsvColor
 import com.google.gson.Gson
 import kotlin.math.roundToInt
 
+private enum class ColorOption(
+    val settingsKey: String,
+    val label: UiText,
+    val dark: Color,
+    val light: Color
+) {
+    Border("borderColor", UiText.BorderColor, Color.DarkGray, Color(0xFF334F77)),
+    DisabledContent(
+        "disabledContentColor",
+        UiText.DisabledContentColor,
+        Color.DarkGray,
+        Color(0x61FFFFFF)
+    ),
+    Background("backgroundColor", UiText.BackgroundColor, Color.Black, Color(0xFF012456)),
+    Text("genericTextColor", UiText.GenericTextColor, Color.White, Color.White),
+    NavigationIcon("navigationIconColor", UiText.NavigationIconColor, Color.White, Color.White),
+    ButtonEnabled(
+        "buttonEnabledColor",
+        UiText.ButtonEnabledColor,
+        Color(0xFF00F6FF),
+        Color(0xFFFF9900)
+    ),
+    ButtonDisabled(
+        "buttonDisabledColor",
+        UiText.ButtonDisabledColor,
+        Color.Gray,
+        Color(0x1EFF9900)
+    ),
+    ButtonText("buttonTextColor", UiText.ButtonTextColor, Color.Black, Color.White),
+    ResultSN("resultSNColor", UiText.ResultSnColor, Color.Yellow, Color.Yellow),
+    ResultAS("resultASColor", UiText.ResultAsColor, Color.Green, Color.Green),
+    ResultPing("resultPingColor", UiText.ResultPingColor, Color(0xFF00FFFF), Color(0xFF00FFFF))
+}
 
 @Composable
-fun SettingsColumn(
+private fun <T> ChoiceRow(
+    label: String,
+    options: Map<T, String>,
+    selected: T,
+    textColor: Color,
+    backgroundColor: Color,
+    onSelect: (T) -> Unit
+) {
+    val expanded = remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 1.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = textColor)
+        Spacer(Modifier.width(12.dp))
+        Box {
+            TextButton(
+                onClick = { expanded.value = true },
+                border = BorderStroke(2.dp, textColor),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(options.getValue(selected), color = textColor)
+            }
+            DropdownMenu(
+                modifier = Modifier.background(backgroundColor),
+                expanded = expanded.value,
+                onDismissRequest = { expanded.value = false }
+            ) {
+                options.forEach { [value, name] ->
+                    DropdownMenuItem(
+                        text = { Text(name, color = textColor) },
+                        onClick = {
+                            expanded.value = false
+                            onSelect(value)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SettingsColumn(
     modifier: Modifier = Modifier, context: Context,
     currentPage: MutableState<String>,
+    uiLanguage: MutableState<UiLanguage>,
     currentLanguage: MutableState<String>, isTraceMapEnabled: MutableState<Boolean>,
     maxTraceTTL: MutableIntState, traceTimeout: MutableState<String>,
     traceCount: MutableState<String>, currentDNSMode: MutableState<String>,
@@ -119,18 +203,27 @@ fun SettingsColumn(
 
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
-    val trHandler = TracerouteHandler()
+    // Preview the selected language here. Only Save applies it to the rest of the app.
+    val selectedUiLanguage = remember(uiLanguage.value) { mutableStateOf(uiLanguage.value) }
+    val ui = rememberUiStrings(selectedUiLanguage.value)
+    val trHandler = remember(ui) { TracerouteHandler(ui) }
     val scrollState = rememberScrollState()
-    val languageExpanded = remember { mutableStateOf(false) }
-    val languageOptions = listOf("Default", "zh", "en")
-    val languageSelectedIndex = remember { mutableIntStateOf(0) }
+    val apiLanguages = mapOf(
+        "Default" to ui[UiText.ApiDefault],
+        "zh" to ui[UiText.ApiChinese],
+        "en" to ui[UiText.ApiEnglish]
+    )
+    val selectedApiLanguage = remember(currentLanguage.value) {
+        mutableStateOf(currentLanguage.value.takeIf { it in apiLanguages } ?: "Default")
+    }
     val enableTraceMapCheckedState = remember { mutableStateOf(true) }
     val maxHopSliderValue = remember { mutableFloatStateOf(30f) }
     val maxTimeoutSliderValue = remember { mutableFloatStateOf(1f) }
     val maxPacketCountSliderValue = remember { mutableFloatStateOf(5f) }
-    val dnsModeExpanded = remember { mutableStateOf(false) }
-    val dnsModeOptions = listOf("udp", "tcp", "doh")
-    val dnsModeSelectedIndex = remember { mutableIntStateOf(0) }
+    val dnsModes = mapOf("udp" to ui[UiText.Udp], "tcp" to ui[UiText.Tcp], "doh" to ui[UiText.Doh])
+    val selectedDnsMode = remember(currentDNSMode.value) {
+        mutableStateOf(currentDNSMode.value.takeIf { it in dnsModes } ?: "udp")
+    }
     val dnsServerText = remember { mutableStateOf("") }
     val dohServersExpanded = remember { mutableStateOf(false) }
     val dohServersSelectedIndex = remember { mutableIntStateOf(0) }
@@ -152,162 +245,91 @@ fun SettingsColumn(
     val powDNSNameText = remember { mutableStateOf("") }
     val apiHostNameText = remember { mutableStateOf("") }
     val apiDNSNameText = remember { mutableStateOf("") }
-    val borderColorValue = remember { mutableStateOf(Color.Blue) }
-    val disabledContentColorValue = remember { mutableStateOf(Color.Blue) }
-    val backgroundColorValue = remember { mutableStateOf(Color.Blue) }
-    val genericTextColorValue = remember { mutableStateOf(Color.Blue) }
-    val navigationIconColorValue = remember { mutableStateOf(Color.Blue) }
-    val buttonEnabledColorValue = remember { mutableStateOf(Color.Blue) }
-    val buttonDisabledColorValue = remember { mutableStateOf(Color.Blue) }
-    val buttonTextColorValue = remember { mutableStateOf(Color.Blue) }
-    val resultSNColorValue = remember { mutableStateOf(Color.Blue) }
-    val resultASColorValue = remember { mutableStateOf(Color.Blue) }
-    val resultPingColorValue = remember { mutableStateOf(Color.Blue) }
-    val colorPickerExpanded = remember { mutableStateOf(false) }
-    val colorPickerCurrentName = remember { mutableStateOf("borderColorValue") }
-    val colorPickerCurrentColor = remember { mutableStateOf(Color.White) }
-    val colorListExpanded = remember { mutableStateOf(false) }
-    val colorLabels: Map<String, String> = mapOf(
-        "borderColorValue" to "Border Color",
-        "disabledContentColorValue" to "Disabled Content Color",
-        "backgroundColorValue" to "Background Color",
-        "genericTextColorValue" to "Generic Text Color",
-        "navigationIconColorValue" to "Navigation Icon Color",
-        "buttonEnabledColorValue" to "Button Enabled Color",
-        "buttonDisabledColorValue" to "Button Disabled Color",
-        "buttonTextColorValue" to "Button Text Color",
-        "resultSNColorValue" to "Result SN Color",
-        "resultASColorValue" to "Result AS Color",
-        "resultPingColorValue" to "Result Ping Color"
+
+    // Only publish the draft palette after the settings file has been written.
+    val savedColors = mapOf(
+        ColorOption.Border to borderColor,
+        ColorOption.DisabledContent to disabledContentColor,
+        ColorOption.Background to backgroundColor,
+        ColorOption.Text to genericTextColor,
+        ColorOption.NavigationIcon to navigationIconColor,
+        ColorOption.ButtonEnabled to buttonEnabledColor,
+        ColorOption.ButtonDisabled to buttonDisabledColor,
+        ColorOption.ButtonText to buttonTextColor,
+        ColorOption.ResultSN to resultSNColor,
+        ColorOption.ResultAS to resultASColor,
+        ColorOption.ResultPing to resultPingColor
     )
-    val currentButtonColor = remember { mutableStateOf(Color.Blue) }
+    var palette by remember { mutableStateOf(savedColors.mapValues { [_, state] -> state.value }) }
+    val previewBackground = palette.getValue(ColorOption.Background)
+    val previewText = palette.getValue(ColorOption.Text)
+    val previewBorder = palette.getValue(ColorOption.Border)
+    val buttonColors = ButtonDefaults.buttonColors(
+        containerColor = palette.getValue(ColorOption.ButtonEnabled),
+        contentColor = palette.getValue(ColorOption.ButtonText),
+        disabledContainerColor = palette.getValue(ColorOption.ButtonDisabled),
+        disabledContentColor = palette.getValue(ColorOption.DisabledContent)
+    )
+    val fieldColors = TextFieldDefaults.colors(
+        unfocusedContainerColor = previewBackground,
+        focusedContainerColor = previewBackground,
+        focusedTextColor = previewText,
+        unfocusedTextColor = previewText
+    )
+    var selectedColor by remember { mutableStateOf(ColorOption.Border) }
+    var colorPickerExpanded by remember { mutableStateOf(false) }
+    var colorListExpanded by remember { mutableStateOf(false) }
+    val swatchColor = palette.getValue(selectedColor)
 
     LaunchedEffect(Unit) {
-        languageSelectedIndex.intValue = languageOptions.indexOf(currentLanguage.value)
         enableTraceMapCheckedState.value = isTraceMapEnabled.value
         maxHopSliderValue.floatValue = maxTraceTTL.intValue.toFloat()
         maxTimeoutSliderValue.floatValue = traceTimeout.value.toFloat()
         maxPacketCountSliderValue.floatValue = traceCount.value.toFloat()
-        dnsModeSelectedIndex.intValue = dnsModeOptions.indexOf(currentDNSMode.value)
         dnsServerText.value = tracerouteDNSServer.value
-        dohServersSelectedIndex.intValue = dohServersOptions.indexOf(currentDOHServer.value)
+        dohServersSelectedIndex.intValue =
+            dohServersOptions.indexOf(currentDOHServer.value).coerceAtLeast(0)
         powHostNameText.value = apiHostNamePOW.value
         powDNSNameText.value = apiDNSNamePOW.value
         apiHostNameText.value = apiHostName.value
         apiDNSNameText.value = apiDNSName.value
-        borderColorValue.value = borderColor.value
-        disabledContentColorValue.value = disabledContentColor.value
-        backgroundColorValue.value = backgroundColor.value
-        genericTextColorValue.value = genericTextColor.value
-        navigationIconColorValue.value = navigationIconColor.value
-        buttonEnabledColorValue.value = buttonEnabledColor.value
-        buttonDisabledColorValue.value = buttonDisabledColor.value
-        buttonTextColorValue.value = buttonTextColor.value
-        resultSNColorValue.value = resultSNColor.value
-        resultASColorValue.value = resultASColor.value
-        resultPingColorValue.value = resultPingColor.value
-
     }
     BackHandler {
         currentPage.value = "main"
     }
 
-    if (colorPickerExpanded.value) {
+    if (colorPickerExpanded) {
+        var pickedColor by remember { mutableStateOf(swatchColor) }
         AlertDialog(
-            onDismissRequest = {
-                colorPickerExpanded.value = false
-            },
-            title = {
-                Text(text = colorLabels[colorPickerCurrentName.value].toString())
-            },
+            onDismissRequest = { colorPickerExpanded = false },
+            containerColor = previewBackground,
+            titleContentColor = previewText,
+            title = { Text(ui[selectedColor.label]) },
             text = {
-                Column {
-                    ClassicColorPicker(
-                        modifier = modifier,
-                        color = HsvColor.from(color = colorPickerCurrentColor.value),
-                        showAlphaBar = true,
-                        onColorChanged = { color: HsvColor ->
-                            colorPickerCurrentColor.value = color.toColor()
-                        })
-                }
+                ClassicColorPicker(
+                    modifier = modifier,
+                    color = HsvColor.from(color = pickedColor),
+                    showAlphaBar = true,
+                    onColorChanged = { pickedColor = it.toColor() }
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        when (colorPickerCurrentName.value) {
-                            "borderColorValue" -> {
-                                borderColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "disabledContentColorValue" -> {
-                                disabledContentColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "backgroundColorValue" -> {
-                                backgroundColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "genericTextColorValue" -> {
-                                genericTextColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "navigationIconColorValue" -> {
-                                navigationIconColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "buttonEnabledColorValue" -> {
-                                buttonEnabledColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "buttonDisabledColorValue" -> {
-                                buttonDisabledColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "buttonTextColorValue" -> {
-                                buttonTextColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "resultSNColorValue" -> {
-                                resultSNColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "resultASColorValue" -> {
-                                resultASColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            "resultPingColorValue" -> {
-                                resultPingColorValue.value = colorPickerCurrentColor.value
-                            }
-
-                            else -> {
-                                borderColorValue.value = colorPickerCurrentColor.value
-                            }
-                        }
-                        colorPickerExpanded.value = false
+                        palette = palette + (selectedColor to pickedColor)
+                        colorPickerExpanded = false
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = buttonEnabledColor.value,
-                        contentColor = buttonTextColor.value,
-                        disabledContainerColor = buttonDisabledColor.value,
-                        disabledContentColor = disabledContentColor.value
-                    )
+                    colors = buttonColors
                 ) {
-                    Text("Ok")
+                    Text(ui[UiText.Ok])
                 }
             },
             dismissButton = {
                 Button(
-                    onClick = {
-                        colorPickerExpanded.value = false
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = buttonEnabledColor.value,
-                        contentColor = buttonTextColor.value,
-                        disabledContainerColor = buttonDisabledColor.value,
-                        disabledContentColor = disabledContentColor.value
-                    )
+                    onClick = { colorPickerExpanded = false },
+                    colors = buttonColors
                 ) {
-                    Text("Cancel")
+                    Text(ui[UiText.Cancel])
                 }
             }
         )
@@ -316,47 +338,40 @@ fun SettingsColumn(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, borderColor.value)
+            .background(previewBackground)
+            .border(1.dp, previewBorder)
             .padding(bottom = 1.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = { currentPage.value = "main" }) {
-            Icon(Icons.Filled.Home, contentDescription = "Home", tint = navigationIconColor.value)
+            Icon(
+                Icons.Filled.Home,
+                contentDescription = ui[UiText.Home],
+                tint = palette.getValue(ColorOption.NavigationIcon)
+            )
         }
         Button(
             modifier = Modifier.alignByBaseline(),
             onClick = {
-                var errorText = ""
-                currentLanguage.value = languageOptions[languageSelectedIndex.intValue]
+                val errors = mutableListOf<String>()
                 isTraceMapEnabled.value = enableTraceMapCheckedState.value
                 maxTraceTTL.intValue = maxHopSliderValue.floatValue.toInt()
                 traceTimeout.value = maxTimeoutSliderValue.floatValue.toInt().toString()
                 traceCount.value = maxPacketCountSliderValue.floatValue.toInt().toString()
-                currentDNSMode.value = dnsModeOptions[dnsModeSelectedIndex.intValue]
-                borderColor.value = borderColorValue.value
-                disabledContentColor.value = disabledContentColorValue.value
-                backgroundColor.value = backgroundColorValue.value
-                genericTextColor.value = genericTextColorValue.value
-                navigationIconColor.value = navigationIconColorValue.value
-                buttonEnabledColor.value = buttonEnabledColorValue.value
-                buttonDisabledColor.value = buttonDisabledColorValue.value
-                buttonTextColor.value = buttonTextColorValue.value
-                resultSNColor.value = resultSNColorValue.value
-                resultASColor.value = resultASColorValue.value
-                resultPingColor.value = resultPingColorValue.value
+                currentDNSMode.value = selectedDnsMode.value
                 if (trHandler.identifyInput(dnsServerText.value) == IPV4_IDENTIFIER ||
                     trHandler.identifyInput(dnsServerText.value) == IPV6_IDENTIFIER
                 ) {
                     tracerouteDNSServer.value = dnsServerText.value
                 } else {
-                    errorText += "Invalid UDP/TCP DNS server, "
+                    errors += ui[UiText.InvalidDnsServer]
                 }
                 currentDOHServer.value = dohServersOptions[dohServersSelectedIndex.intValue]
                 if (trHandler.identifyInput(powHostNameText.value) == HOSTNAME_IDENTIFIER) {
                     apiHostNamePOW.value = powHostNameText.value
                 } else {
-                    errorText += "Invalid Hostname for POW server, "
+                    errors += ui[UiText.InvalidPowHost]
                 }
                 if (trHandler.identifyInput(powDNSNameText.value) == IPV4_IDENTIFIER ||
                     trHandler.identifyInput(powDNSNameText.value) == IPV6_IDENTIFIER ||
@@ -364,13 +379,13 @@ fun SettingsColumn(
                 ) {
                     apiDNSNamePOW.value = powDNSNameText.value
                 } else {
-                    errorText += "Invalid DNS Hostname for POW server, "
+                    errors += ui[UiText.InvalidPowDns]
                 }
 
                 if (trHandler.identifyInput(apiHostNameText.value) == HOSTNAME_IDENTIFIER) {
                     apiHostName.value = apiHostNameText.value
                 } else {
-                    errorText += "Invalid Hostname for API server, "
+                    errors += ui[UiText.InvalidApiHost]
                 }
 
                 if (trHandler.identifyInput(apiDNSNameText.value) == IPV4_IDENTIFIER ||
@@ -379,14 +394,15 @@ fun SettingsColumn(
                 ) {
                     apiDNSName.value = apiDNSNameText.value
                 } else {
-                    errorText += "Invalid DNS Hostname for API server, "
+                    errors += ui[UiText.InvalidApiDns]
                 }
 
-                if (errorText != "") {
-                    Toast.makeText(context, errorText, Toast.LENGTH_LONG).show()
+                if (errors.isNotEmpty()) {
+                    Toast.makeText(context, errors.joinToString("\n"), Toast.LENGTH_LONG).show()
                 } else {
                     val savingSettingsMap = mapOf(
-                        "currentLanguage" to currentLanguage.value,
+                        "uiLanguage" to selectedUiLanguage.value.tag,
+                        "currentLanguage" to selectedApiLanguage.value,
                         "isTraceMapEnabled" to isTraceMapEnabled.value,
                         "maxTraceTTL" to maxTraceTTL.intValue.toString(),
                         "traceTimeout" to traceTimeout.value,
@@ -397,19 +413,8 @@ fun SettingsColumn(
                         "apiHostNamePOW" to apiHostNamePOW.value,
                         "apiDNSNamePOW" to apiDNSNamePOW.value,
                         "apiHostName" to apiHostName.value,
-                        "apiDNSName" to apiDNSName.value,
-                        "borderColor" to borderColor.value.toArgb(),
-                        "disabledContentColor" to disabledContentColor.value.toArgb(),
-                        "backgroundColor" to backgroundColor.value.toArgb(),
-                        "genericTextColor" to genericTextColor.value.toArgb(),
-                        "navigationIconColor" to navigationIconColor.value.toArgb(),
-                        "buttonEnabledColor" to buttonEnabledColor.value.toArgb(),
-                        "buttonDisabledColor" to buttonDisabledColor.value.toArgb(),
-                        "buttonTextColor" to buttonTextColor.value.toArgb(),
-                        "resultSNColor" to resultSNColor.value.toArgb(),
-                        "resultASColor" to resultASColor.value.toArgb(),
-                        "resultPingColor" to resultPingColor.value.toArgb()
-                    )
+                        "apiDNSName" to apiDNSName.value
+                    ) + palette.map { [option, color] -> option.settingsKey to color.toArgb() }
                     try {
                         val gson = Gson()
                         val jsonString = gson.toJson(savingSettingsMap)
@@ -417,64 +422,47 @@ fun SettingsColumn(
                             .use { outputStream ->
                                 outputStream.write(jsonString.toByteArray())
                             }
+                        savedColors.forEach { [option, state] ->
+                            state.value = palette.getValue(option)
+                        }
+                        uiLanguage.value = selectedUiLanguage.value
+                        currentLanguage.value = selectedApiLanguage.value
+                        Toast.makeText(context, ui[UiText.Saved], Toast.LENGTH_LONG).show()
                     } catch (e: Exception) {
-                        Log.e("SettingSaveHandler", e.printStackTrace().toString())
+                        Log.e("SettingSaveHandler", "Failed to save settings", e)
+                        Toast.makeText(context, ui[UiText.SaveFailed], Toast.LENGTH_LONG).show()
                     }
-                    Toast.makeText(context, "Change Saved!", Toast.LENGTH_LONG).show()
                 }
-
             },
-            colors = ButtonDefaults.buttonColors(
-                containerColor = buttonEnabledColor.value,
-                contentColor = buttonTextColor.value,
-                disabledContainerColor = buttonDisabledColor.value,
-                disabledContentColor = disabledContentColor.value
-            )
-
+            colors = buttonColors
         ) {
-            Text("Save")
+            Text(ui[UiText.Save])
         }
     }
-    Spacer(modifier = Modifier.height(8.dp))
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(previewBackground)
+            .padding(top = 8.dp)
             .verticalScroll(scrollState),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                //.border(1.dp, borderColor.value)
-                .padding(bottom = 1.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("API Language   ", color = genericTextColor.value)
-            TextButton(
-                onClick = { languageExpanded.value = true },
-                border = BorderStroke(2.dp, genericTextColor.value),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text(
-                    text = languageOptions[languageSelectedIndex.intValue],
-                    color = genericTextColor.value
-                )
-            }
-            DropdownMenu(
-                modifier = Modifier.background(backgroundColor.value),
-                expanded = languageExpanded.value,
-                onDismissRequest = { languageExpanded.value = false }
-            ) {
-                languageOptions.forEachIndexed { index, text ->
-                    DropdownMenuItem(onClick = {
-                        languageSelectedIndex.intValue = index
-                        languageExpanded.value = false
-                    }, text = { Text(text = text) })
-                }
-            }
-        }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        ChoiceRow(
+            label = ui[UiText.UiLanguage],
+            options = UiLanguage.entries.associateWith { ui[it.label] },
+            selected = selectedUiLanguage.value,
+            textColor = previewText,
+            backgroundColor = previewBackground
+        ) { selectedUiLanguage.value = it }
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
+        ChoiceRow(
+            label = ui[UiText.ApiLanguage],
+            options = apiLanguages,
+            selected = selectedApiLanguage.value,
+            textColor = previewText,
+            backgroundColor = previewBackground
+        ) { selectedApiLanguage.value = it }
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -482,7 +470,7 @@ fun SettingsColumn(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Enable TraceMap", color = genericTextColor.value)
+            Text(ui[UiText.EnableTraceMap], color = previewText)
             Checkbox(
                 checked = enableTraceMapCheckedState.value,
                 onCheckedChange = { enableTraceMapCheckedState.value = it },
@@ -494,7 +482,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -503,10 +491,9 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("TTL:", color = genericTextColor.value)
             Text(
-                maxHopSliderValue.floatValue.toInt().toString(),
-                color = genericTextColor.value
+                ui.format(UiText.Ttl, maxHopSliderValue.floatValue.toInt().toString()),
+                color = previewText
             )
             Slider(
                 value = maxHopSliderValue.floatValue,
@@ -518,7 +505,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -527,10 +514,9 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Single Packet Timeout (Sec):", color = genericTextColor.value)
             Text(
-                maxTimeoutSliderValue.floatValue.toInt().toString(),
-                color = genericTextColor.value
+                ui.format(UiText.Timeout, maxTimeoutSliderValue.floatValue.toInt().toString()),
+                color = previewText
             )
             Slider(
                 value = maxTimeoutSliderValue.floatValue,
@@ -542,7 +528,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -551,10 +537,12 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Packet Count:", color = genericTextColor.value)
             Text(
-                maxPacketCountSliderValue.floatValue.toInt().toString(),
-                color = genericTextColor.value
+                ui.format(
+                    UiText.PacketCount,
+                    maxPacketCountSliderValue.floatValue.toInt().toString()
+                ),
+                color = previewText
             )
             Slider(
                 value = maxPacketCountSliderValue.floatValue,
@@ -566,40 +554,15 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                //.border(1.dp, genericTextColor.value)
-                .padding(bottom = 1.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("DNS Mode   ", color = genericTextColor.value)
-            TextButton(
-                onClick = { dnsModeExpanded.value = true },
-                border = BorderStroke(2.dp, genericTextColor.value),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text(
-                    text = dnsModeOptions[dnsModeSelectedIndex.intValue],
-                    color = genericTextColor.value
-                )
-            }
-            DropdownMenu(
-                modifier = Modifier.background(backgroundColor.value),
-                expanded = dnsModeExpanded.value,
-                onDismissRequest = { dnsModeExpanded.value = false }
-            ) {
-                dnsModeOptions.forEachIndexed { index, text ->
-                    DropdownMenuItem(onClick = {
-                        dnsModeSelectedIndex.intValue = index
-                        dnsModeExpanded.value = false
-                    }, text = { Text(text = text) })
-                }
-            }
-        }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
+        ChoiceRow(
+            label = ui[UiText.DnsMode],
+            options = dnsModes,
+            selected = selectedDnsMode.value,
+            textColor = previewText,
+            backgroundColor = previewBackground
+        ) { selectedDnsMode.value = it }
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -608,7 +571,7 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("UDP/TCP DNS Server:", color = genericTextColor.value)
+            Text(ui[UiText.DnsServer], color = previewText)
             TextField(
                 keyboardOptions = KeyboardOptions.Default.copy(
                     imeAction = ImeAction.Done
@@ -624,14 +587,9 @@ fun SettingsColumn(
                     dnsServerText.value = it
                     dnsServerText.value = dnsServerText.value.replace("\n", "").trim()
                 },
-                colors = TextFieldDefaults.colors(
-                    unfocusedContainerColor = backgroundColor.value,
-                    focusedContainerColor = backgroundColor.value,
-                    focusedTextColor = genericTextColor.value,
-                    unfocusedTextColor = genericTextColor.value
-                ),
+                colors = fieldColors,
                 placeholder = {
-                    Text("Insert IPv4 or IPv6", color = genericTextColor.value)
+                    Text(ui[UiText.IpHint], color = previewText)
                 },
                 modifier = modifier
                     .fillMaxWidth()
@@ -639,29 +597,29 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                //.border(1.dp, genericTextColor.value)
                 .padding(bottom = 1.dp),
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Doh Server   ", color = genericTextColor.value)
+            Text(ui[UiText.DohServer], color = previewText)
+            Spacer(modifier = Modifier.width(12.dp))
             TextButton(
                 onClick = { dohServersExpanded.value = true },
-                border = BorderStroke(2.dp, genericTextColor.value),
+                border = BorderStroke(2.dp, previewText),
                 shape = RoundedCornerShape(8.dp)
             ) {
                 Text(
                     text = dohServersOptions[dohServersSelectedIndex.intValue],
-                    color = genericTextColor.value
+                    color = previewText
                 )
             }
             DropdownMenu(
-                modifier = Modifier.background(backgroundColor.value),
+                modifier = Modifier.background(previewBackground),
                 expanded = dohServersExpanded.value,
                 onDismissRequest = { dohServersExpanded.value = false }
             ) {
@@ -669,11 +627,11 @@ fun SettingsColumn(
                     DropdownMenuItem(onClick = {
                         dohServersSelectedIndex.intValue = index
                         dohServersExpanded.value = false
-                    }, text = { Text(text = text) })
+                    }, text = { Text(text = text, color = previewText) })
                 }
             }
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -682,7 +640,7 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("POW HostName:", color = genericTextColor.value)
+            Text(ui[UiText.PowHost], color = previewText)
             TextField(
                 keyboardOptions = KeyboardOptions.Default.copy(
                     imeAction = ImeAction.Done
@@ -698,14 +656,9 @@ fun SettingsColumn(
                     powHostNameText.value = it
                     powHostNameText.value = powHostNameText.value.replace("\n", "").trim()
                 },
-                colors = TextFieldDefaults.colors(
-                    unfocusedContainerColor = backgroundColor.value,
-                    focusedContainerColor = backgroundColor.value,
-                    focusedTextColor = genericTextColor.value,
-                    unfocusedTextColor = genericTextColor.value
-                ),
+                colors = fieldColors,
                 placeholder = {
-                    Text("Insert Hostname", color = genericTextColor.value)
+                    Text(ui[UiText.HostHint], color = previewText)
                 },
                 modifier = modifier
                     .fillMaxWidth()
@@ -713,7 +666,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -722,7 +675,7 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("POW DNSName:", color = genericTextColor.value)
+            Text(ui[UiText.PowDns], color = previewText)
             TextField(
                 keyboardOptions = KeyboardOptions.Default.copy(
                     imeAction = ImeAction.Done
@@ -738,14 +691,9 @@ fun SettingsColumn(
                     powDNSNameText.value = it
                     powDNSNameText.value = powDNSNameText.value.replace("\n", "").trim()
                 },
-                colors = TextFieldDefaults.colors(
-                    unfocusedContainerColor = backgroundColor.value,
-                    focusedContainerColor = backgroundColor.value,
-                    focusedTextColor = genericTextColor.value,
-                    unfocusedTextColor = genericTextColor.value
-                ),
+                colors = fieldColors,
                 placeholder = {
-                    Text("Insert Hostname, IPv4 or IPv6", color = genericTextColor.value)
+                    Text(ui[UiText.AddressHint], color = previewText)
                 },
                 modifier = modifier
                     .fillMaxWidth()
@@ -753,7 +701,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
 
         Row(
             modifier = Modifier
@@ -763,7 +711,7 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("API HostName:", color = genericTextColor.value)
+            Text(ui[UiText.ApiHost], color = previewText)
             TextField(
                 keyboardOptions = KeyboardOptions.Default.copy(
                     imeAction = ImeAction.Done
@@ -779,14 +727,9 @@ fun SettingsColumn(
                     apiHostNameText.value = it
                     apiHostNameText.value = apiHostNameText.value.replace("\n", "").trim()
                 },
-                colors = TextFieldDefaults.colors(
-                    unfocusedContainerColor = backgroundColor.value,
-                    focusedContainerColor = backgroundColor.value,
-                    focusedTextColor = genericTextColor.value,
-                    unfocusedTextColor = genericTextColor.value
-                ),
+                colors = fieldColors,
                 placeholder = {
-                    Text("Insert Hostname", color = genericTextColor.value)
+                    Text(ui[UiText.HostHint], color = previewText)
                 },
                 modifier = modifier
                     .fillMaxWidth()
@@ -794,7 +737,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -803,7 +746,7 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("API DNSName:", color = genericTextColor.value)
+            Text(ui[UiText.ApiDns], color = previewText)
             TextField(
                 keyboardOptions = KeyboardOptions.Default.copy(
                     imeAction = ImeAction.Done
@@ -819,14 +762,9 @@ fun SettingsColumn(
                     apiDNSNameText.value = it
                     apiDNSNameText.value = apiDNSNameText.value.replace("\n", "").trim()
                 },
-                colors = TextFieldDefaults.colors(
-                    unfocusedContainerColor = backgroundColor.value,
-                    focusedContainerColor = backgroundColor.value,
-                    focusedTextColor = genericTextColor.value,
-                    unfocusedTextColor = genericTextColor.value
-                ),
+                colors = fieldColors,
                 placeholder = {
-                    Text("Insert Hostname, IPv4 or IPv6", color = genericTextColor.value)
+                    Text(ui[UiText.AddressHint], color = previewText)
                 },
                 modifier = modifier
                     .fillMaxWidth()
@@ -834,7 +772,7 @@ fun SettingsColumn(
             )
 
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -843,95 +781,43 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Select Color    ", color = genericTextColor.value)
+            Text(ui[UiText.SelectColor], color = previewText)
+            Spacer(modifier = Modifier.width(12.dp))
             TextButton(
-                onClick = { colorListExpanded.value = true },
-                border = BorderStroke(2.dp, genericTextColor.value),
+                onClick = { colorListExpanded = true },
+                border = BorderStroke(2.dp, previewText),
                 shape = RoundedCornerShape(8.dp)
             ) {
-                Text(
-                    text = colorLabels[colorPickerCurrentName.value].toString(),
-                    color = genericTextColor.value
-                )
+                Text(ui[selectedColor.label], color = previewText)
             }
             DropdownMenu(
-                modifier = Modifier.background(backgroundColor.value),
-                expanded = colorListExpanded.value,
-                onDismissRequest = { colorListExpanded.value = false }
+                modifier = Modifier.background(previewBackground),
+                expanded = colorListExpanded,
+                onDismissRequest = { colorListExpanded = false }
             ) {
-                colorLabels.keys.forEach { text ->
-                    DropdownMenuItem(onClick = {
-                        colorPickerCurrentName.value = text
-                        colorListExpanded.value = false
-                    }, text = { Text(text = colorLabels[text].toString()) })
-                }
-            }
-            when (colorPickerCurrentName.value) {
-                "borderColorValue" -> {
-                    currentButtonColor.value = borderColorValue.value
-                }
-
-                "disabledContentColorValue" -> {
-                    currentButtonColor.value = disabledContentColorValue.value
-                }
-
-                "backgroundColorValue" -> {
-                    currentButtonColor.value = backgroundColorValue.value
-                }
-
-                "genericTextColorValue" -> {
-                    currentButtonColor.value = genericTextColorValue.value
-                }
-
-                "navigationIconColorValue" -> {
-                    currentButtonColor.value = navigationIconColorValue.value
-                }
-
-                "buttonEnabledColorValue" -> {
-                    currentButtonColor.value = buttonEnabledColorValue.value
-                }
-
-                "buttonDisabledColorValue" -> {
-                    currentButtonColor.value = buttonDisabledColorValue.value
-                }
-
-                "buttonTextColorValue" -> {
-                    currentButtonColor.value = buttonTextColorValue.value
-                }
-
-                "resultSNColorValue" -> {
-                    currentButtonColor.value = resultSNColorValue.value
-                }
-
-                "resultASColorValue" -> {
-                    currentButtonColor.value = resultASColorValue.value
-                }
-
-                "resultPingColorValue" -> {
-                    currentButtonColor.value = resultPingColorValue.value
-                }
-
-                else -> {
-                    currentButtonColor.value = borderColorValue.value
+                ColorOption.entries.forEach { option ->
+                    DropdownMenuItem(
+                        onClick = {
+                            selectedColor = option
+                            colorListExpanded = false
+                        },
+                        text = { Text(ui[option.label], color = previewText) }
+                    )
                 }
             }
             Button(
-                modifier = Modifier.alignByBaseline(),
-                onClick = {
-                    colorPickerExpanded.value = true
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = currentButtonColor.value,
-                    contentColor = currentButtonColor.value,
-                    disabledContainerColor = currentButtonColor.value,
-                    disabledContentColor = currentButtonColor.value
-                )
+                modifier = Modifier
+                    .alignByBaseline()
+                    .semantics {
+                        contentDescription = ui[selectedColor.label]
+                    },
+                onClick = { colorPickerExpanded = true },
+                colors = ButtonDefaults.buttonColors(containerColor = swatchColor)
             ) {
-                Text("")
+                Spacer(Modifier.width(1.dp))
             }
-
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -940,60 +826,22 @@ fun SettingsColumn(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Color Presets    ", color = genericTextColor.value)
+            Text(ui[UiText.ColorPresets], color = previewText)
+            Spacer(modifier = Modifier.width(12.dp))
             Button(
-                onClick = {
-                    borderColorValue.value = Color.DarkGray
-                    disabledContentColorValue.value = Color.DarkGray
-                    backgroundColorValue.value = Color.Black
-                    genericTextColorValue.value = Color.White
-                    navigationIconColorValue.value = Color.White
-                    buttonEnabledColorValue.value = Color(0xFF00F6FF)
-                    buttonDisabledColorValue.value = Color.Gray
-                    buttonTextColorValue.value = Color.Black
-                    resultSNColorValue.value = Color.Yellow
-                    resultASColorValue.value = Color.Green
-                    resultPingColorValue.value = Color(0xFF00FFFF)
-
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = buttonEnabledColor.value,
-                    contentColor = buttonTextColor.value,
-                    disabledContainerColor = buttonDisabledColor.value,
-                    disabledContentColor = disabledContentColor.value
-                )
+                onClick = { palette = ColorOption.entries.associateWith { it.dark } },
+                colors = buttonColors
             ) {
-                Text("Dark Preset")
+                Text(ui[UiText.DarkPreset])
             }
             Button(
-                onClick = {
-                    borderColorValue.value = Color(0xFF334F77)
-                    disabledContentColorValue.value = Color(0x61FFFFFF)
-                    backgroundColorValue.value = Color(0xFF012456)
-                    genericTextColorValue.value = Color.White
-                    navigationIconColorValue.value = Color.White
-                    buttonEnabledColorValue.value = Color(0xFFFF9900)
-                    buttonDisabledColorValue.value = Color(0x1EFF9900)
-                    buttonTextColorValue.value = Color.White
-                    resultSNColorValue.value = Color.Yellow
-                    resultASColorValue.value = Color.Green
-                    resultPingColorValue.value = Color(0xFF00FFFF)
-
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = buttonEnabledColor.value,
-                    contentColor = buttonTextColor.value,
-                    disabledContainerColor = buttonDisabledColor.value,
-                    disabledContentColor = disabledContentColor.value
-                )
+                onClick = { palette = ColorOption.entries.associateWith { it.light } },
+                colors = buttonColors
             ) {
-                Text("Light Preset")
+                Text(ui[UiText.LightPreset])
             }
-
         }
-        HorizontalDivider(color = borderColor.value, thickness = 1.dp)
-
-
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
     }
 }
 

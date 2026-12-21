@@ -44,11 +44,11 @@ extensions.configure<ApplicationExtension> {
 
     defaultConfig {
         applicationId = "com.surfaceocean.nexttraceroute"
-        minSdk = 23
+        minSdk = 24
         //noinspection OldTargetApi
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.1.7"
+        versionCode = 18
+        versionName = "0.1.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

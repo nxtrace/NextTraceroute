@@ -36,8 +36,6 @@ The "Compose Color Picker" library is licensed under the MIT License.
 
 package com.surfaceocean.nexttraceroute
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
@@ -151,7 +149,8 @@ abstract class AppDatabase : RoomDatabase() {
 }
 
 @Composable
-fun HistoryPage(
+internal fun HistoryPage(
+    ui: UiStrings,
     context: Context, currentPage: MutableState<String>,
     historyDao: HistoryDao, db: AppDatabase,
     borderColor: MutableState<Color>,
@@ -169,7 +168,7 @@ fun HistoryPage(
     BackHandler {
         currentPage.value = "main"
     }
-    val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val copyText = rememberCopyText(ui)
     val isDeleteAllTriggered = remember { mutableStateOf(false) }
     val allData = remember { mutableStateListOf<HistoryData>() }
     //make sure isDatabaseUpdateTriggered is true by default in order to initiate in the first compose
@@ -199,7 +198,7 @@ fun HistoryPage(
                 } catch (e: Exception) {
                     Log.e("databaseHandler", e.printStackTrace().toString())
                 }
-                clearDBToastInfo.value = "Database Cleared!"
+                clearDBToastInfo.value = ui[UiText.HistoryCleared]
                 isDatabaseUpdateTriggered.value = true
                 isDeleteAllTriggered.value = false
 
@@ -236,7 +235,7 @@ fun HistoryPage(
                 } catch (e: Exception) {
                     Log.e("databaseHandler", e.printStackTrace().toString())
                 }
-                clearDBToastInfo.value = "Item Deleted!"
+                clearDBToastInfo.value = ui[UiText.ItemDeleted]
                 currentDeletionUUID.value = MAGIC_UUID
                 isDatabaseUpdateTriggered.value = true
 
@@ -257,7 +256,11 @@ fun HistoryPage(
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = { currentPage.value = "main" }) {
-            Icon(Icons.Filled.Home, contentDescription = "Home", tint = navigationIconColor.value)
+            Icon(
+                Icons.Filled.Home,
+                contentDescription = ui[UiText.Home],
+                tint = navigationIconColor.value
+            )
         }
         Button(
             onClick = {
@@ -271,7 +274,7 @@ fun HistoryPage(
                 disabledContentColor = disabledContentColor.value
             )
         ) {
-            Text("Clear")
+            Text(ui[UiText.Clear])
         }
         if (showDeleteAllWarningDialog.value) {
             AlertDialog(
@@ -281,13 +284,13 @@ fun HistoryPage(
                 },
                 title = {
                     Text(
-                        text = "Warning",
+                        text = ui[UiText.Warning],
                         color = genericTextColor.value
                     )
                 },
                 text = {
                     Text(
-                        "Are you sure to clear the history database?",
+                        ui[UiText.ClearHistoryPrompt],
                         color = genericTextColor.value
                     )
                 },
@@ -304,7 +307,7 @@ fun HistoryPage(
                             disabledContentColor = disabledContentColor.value
                         )
                     ) {
-                        Text("Yes")
+                        Text(ui[UiText.Yes])
                     }
                 },
                 dismissButton = {
@@ -319,7 +322,7 @@ fun HistoryPage(
                             disabledContentColor = disabledContentColor.value
                         )
                     ) {
-                        Text("Cancel")
+                        Text(ui[UiText.Cancel])
                     }
                 }
             )
@@ -338,10 +341,12 @@ fun HistoryPage(
                 .fillMaxWidth()
         ) {
             itemsIndexed(items = allData, key = { _, item -> item.uuid }) { allDataIndex, item ->
-                val preShareText = "Date:" + SimpleDateFormat(
+                val date = SimpleDateFormat(
                     "yyyy-MM-dd HH:mm:ss",
-                    Locale.getDefault()
-                ).format(Date(item.timeStamp)) + "\n"
+                    Locale.ROOT
+                ).format(Date(item.timeStamp))
+                val shareText = ui.format(UiText.Date, date) + "\n" +
+                        ui.traceResult(item.ip, item.domain, item.history)
                 Row(
                     modifier = Modifier
                         .border(1.dp, borderColor.value)
@@ -357,12 +362,7 @@ fun HistoryPage(
                     ) {
                         Text(
                             color = resultASColor.value,
-                            text = SimpleDateFormat(
-                                "yyyy-MM-dd HH:mm:ss",
-                                Locale.getDefault()
-                            ).format(
-                                Date(item.timeStamp)
-                            ),
+                            text = date,
                             modifier = Modifier.padding(start = 4.dp)
                         )
                         //val ipText= remember{mutableStateOf(item.ip)}
@@ -370,20 +370,13 @@ fun HistoryPage(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .pointerInput(item.ip) {
+                                    .pointerInput(item.ip, copyText) {
                                         detectTapGestures(
                                             onLongPress = {
-                                                clipboardManager.setPrimaryClip(
-                                                    ClipData.newPlainText(
-                                                        "simple text",
-                                                        item.ip
-                                                    )
+                                                copyText(
+                                                    UiText.ClipboardText,
+                                                    item.ip
                                                 )
-                                                Toast.makeText(
-                                                    context,
-                                                    "Copied!",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
                                             },
                                             onTap = {
                                                 val tapURL = "https://bgp.tools/search?q=${item.ip}"
@@ -412,20 +405,13 @@ fun HistoryPage(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .pointerInput(item.domain) {
+                                    .pointerInput(item.domain, copyText) {
                                         detectTapGestures(
                                             onLongPress = {
-                                                clipboardManager.setPrimaryClip(
-                                                    ClipData.newPlainText(
-                                                        "simple text",
-                                                        item.domain
-                                                    )
+                                                copyText(
+                                                    UiText.ClipboardText,
+                                                    item.domain
                                                 )
-                                                Toast.makeText(
-                                                    context,
-                                                    "Copied!",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
                                             },
                                             onTap = {
                                                 val tapURL =
@@ -459,7 +445,7 @@ fun HistoryPage(
                         }) {
                         Icon(
                             Icons.Filled.Info,
-                            contentDescription = "Info",
+                            contentDescription = ui[UiText.Details],
                             tint = navigationIconColor.value
                         )
                     }
@@ -479,7 +465,7 @@ fun HistoryPage(
                             text = {
                                 Column(modifier = Modifier.verticalScroll(scrollState)) {
                                     Text(
-                                        preShareText + item.history,
+                                        shareText,
                                         color = genericTextColor.value
                                     )
                                 }
@@ -487,16 +473,7 @@ fun HistoryPage(
                             },
                             confirmButton = {
                                 Button(
-                                    onClick = {
-                                        clipboardManager.setPrimaryClip(
-                                            ClipData.newPlainText(
-                                                "simple text",
-                                                preShareText + item.history
-                                            )
-                                        )
-                                        Toast.makeText(context, "Copied!", Toast.LENGTH_SHORT)
-                                            .show()
-                                    },
+                                    onClick = { copyText(UiText.CopyResult, shareText) },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = buttonEnabledColor.value,
                                         contentColor = buttonTextColor.value,
@@ -504,7 +481,7 @@ fun HistoryPage(
                                         disabledContentColor = disabledContentColor.value
                                     )
                                 ) {
-                                    Text("Copy")
+                                    Text(ui[UiText.Copy])
                                 }
                             },
                             dismissButton = {
@@ -519,7 +496,7 @@ fun HistoryPage(
                                         disabledContentColor = disabledContentColor.value
                                     )
                                 ) {
-                                    Text("OK")
+                                    Text(ui[UiText.Ok])
                                 }
                             }
                         )
@@ -527,22 +504,22 @@ fun HistoryPage(
                     IconButton(onClick = {
                         val shareIntent = Intent().apply {
                             action = Intent.ACTION_SEND
-                            putExtra(Intent.EXTRA_TEXT, preShareText + item.history)
+                            putExtra(Intent.EXTRA_TEXT, shareText)
                             type = "text/plain"
                         }
-                        val chooser = Intent.createChooser(shareIntent, "Share to")
+                        val chooser = Intent.createChooser(shareIntent, ui[UiText.ShareTo])
                         context.startActivity(chooser)
                     }) {
                         Icon(
                             Icons.Filled.Share,
-                            contentDescription = "Share",
+                            contentDescription = ui[UiText.Share],
                             tint = navigationIconColor.value
                         )
                     }
                     IconButton(onClick = { currentDeletionUUID.value = item.uuid }) {
                         Icon(
                             Icons.Filled.Delete,
-                            contentDescription = "Delete",
+                            contentDescription = ui[UiText.Delete],
                             tint = navigationIconColor.value
                         )
                     }

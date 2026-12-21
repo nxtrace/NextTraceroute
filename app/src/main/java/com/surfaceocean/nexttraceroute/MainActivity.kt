@@ -39,7 +39,6 @@ package com.surfaceocean.nexttraceroute
 
 import android.app.Activity
 import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -109,6 +108,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -129,7 +130,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+
+private const val DEFAULT_API_HOST = "api.nxtrace.org"
+private const val LEGACY_API_HOST = "origin-fallback.nxtrace.org"
+
+private fun Map<String, Any>.apiAddress(key: String): String {
+    val address = this[key] as? String ?: return DEFAULT_API_HOST
+    return if (address.trim().removeSuffix(".").equals(LEGACY_API_HOST, ignoreCase = true)) {
+        DEFAULT_API_HOST
+    } else {
+        address
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,6 +173,8 @@ class MainActivity : ComponentActivity() {
                     val isSearchBarEnabled = remember { mutableStateOf(true) }
                     val currentPage = remember { mutableStateOf("main") }
                     val context = LocalContext.current
+                    val uiLanguage = remember { mutableStateOf(UiLanguage.resolve()) }
+                    val settingsLoaded = remember { mutableStateOf(false) }
                     val currentLanguage =
                         remember { mutableStateOf("Default") } // Default, zh or en
                     val isTraceMapEnabled = remember { mutableStateOf(true) }
@@ -168,34 +184,37 @@ class MainActivity : ComponentActivity() {
                     val currentDNSMode = remember { mutableStateOf("udp") }
                     val currentDOHServer = remember { mutableStateOf("https://1.1.1.1/dns-query") }
                     val tracerouteDNSServer = remember { mutableStateOf("1.1.1.1") }
-                    val apiHostNamePOW = remember { mutableStateOf("origin-fallback.nxtrace.org") }
-                    val apiDNSNamePOW = remember { mutableStateOf("api.nxtrace.org") }
-                    val apiHostName = remember { mutableStateOf("origin-fallback.nxtrace.org") }
-                    val apiDNSName = remember { mutableStateOf("api.nxtrace.org") }
+                    val apiHostNamePOW = remember { mutableStateOf(DEFAULT_API_HOST) }
+                    val apiDNSNamePOW = remember { mutableStateOf(DEFAULT_API_HOST) }
+                    val apiHostName = remember { mutableStateOf(DEFAULT_API_HOST) }
+                    val apiDNSName = remember { mutableStateOf(DEFAULT_API_HOST) }
                     val lastBackPress = remember { mutableLongStateOf(0L) }
                     val listState = rememberLazyListState()
                     val isScrollToFirstLineTriggered = remember { mutableStateOf(false) }
-                    val db = Room.databaseBuilder(
-                        context,
-                        AppDatabase::class.java, "app-database"
-                    ).build()
+                    val db = remember(context) {
+                        Room.databaseBuilder(context, AppDatabase::class.java, "app-database")
+                            .build()
+                    }
                     val historyDao = db.historyDao()
 
-                    //load settings from file
+                    // Resolve the saved language before showing any app text.
                     LaunchedEffect(Unit) {
                         try {
                             val file = File(context.filesDir, "settings.json")
                             if (file.exists()) {
-                                context.openFileInput("settings.json").use { inputStream ->
-                                    val size = inputStream.available()
-                                    val buffer = ByteArray(size)
-                                    inputStream.read(buffer)
-                                    val jsonString = String(buffer)
-                                    val gson = Gson()
+                                val settingsMap = withContext(Dispatchers.IO) {
                                     val mapType = object : TypeToken<Map<String, Any>>() {}.type
-                                    val settingsMap: Map<String, Any> =
-                                        gson.fromJson(jsonString, mapType)
-                                    currentLanguage.value = settingsMap["currentLanguage"] as String
+                                    file.bufferedReader()
+                                        .use { Gson().fromJson<Map<String, Any>>(it, mapType) }
+                                }
+                                if (settingsMap != null) {
+                                    uiLanguage.value = UiLanguage.resolve(settingsMap["uiLanguage"])
+                                    currentLanguage.value =
+                                        settingsMap["currentLanguage"] as? String ?: "Default"
+                                    apiHostNamePOW.value = settingsMap.apiAddress("apiHostNamePOW")
+                                    apiDNSNamePOW.value = settingsMap.apiAddress("apiDNSNamePOW")
+                                    apiHostName.value = settingsMap.apiAddress("apiHostName")
+                                    apiDNSName.value = settingsMap.apiAddress("apiDNSName")
                                     isTraceMapEnabled.value =
                                         settingsMap["isTraceMapEnabled"] as Boolean
                                     maxTraceTTL.intValue =
@@ -207,10 +226,6 @@ class MainActivity : ComponentActivity() {
                                         settingsMap["tracerouteDNSServer"] as String
                                     currentDOHServer.value =
                                         settingsMap["currentDOHServer"] as String
-                                    apiHostNamePOW.value = settingsMap["apiHostNamePOW"] as String
-                                    apiDNSNamePOW.value = settingsMap["apiDNSNamePOW"] as String
-                                    apiHostName.value = settingsMap["apiHostName"] as String
-                                    apiDNSName.value = settingsMap["apiDNSName"] as String
                                     borderColor.value =
                                         Color((settingsMap["borderColor"] as Double).toInt())
                                     disabledContentColor.value =
@@ -234,14 +249,15 @@ class MainActivity : ComponentActivity() {
                                     resultPingColor.value =
                                         Color((settingsMap["resultPingColor"] as Double).toInt())
                                 }
-
                             }
-
-
                         } catch (e: Exception) {
-                            Log.e("readSettingsHandler", e.printStackTrace().toString())
+                            Log.e("readSettingsHandler", "Failed to read settings", e)
+                        } finally {
+                            settingsLoaded.value = true
                         }
                     }
+                    if (!settingsLoaded.value) return@Surface
+                    val ui = rememberUiStrings(uiLanguage.value)
 
                     //scroll to first line after run button is pressed
                     LaunchedEffect(Unit) {
@@ -261,7 +277,7 @@ class MainActivity : ComponentActivity() {
                         } else {
                             Toast.makeText(
                                 context,
-                                "Press again to exit this program!",
+                                ui[UiText.ExitPrompt],
                                 Toast.LENGTH_SHORT
                             ).show()
                             lastBackPress.longValue = System.currentTimeMillis()
@@ -276,6 +292,7 @@ class MainActivity : ComponentActivity() {
                                 SettingsColumn(
                                     context = context,
                                     currentPage = currentPage,
+                                    uiLanguage = uiLanguage,
                                     currentLanguage = currentLanguage,
                                     isTraceMapEnabled = isTraceMapEnabled,
                                     maxTraceTTL = maxTraceTTL,
@@ -304,6 +321,7 @@ class MainActivity : ComponentActivity() {
 
                             "history" -> {
                                 HistoryPage(
+                                    ui = ui,
                                     context = context,
                                     currentPage = currentPage,
                                     historyDao = historyDao,
@@ -324,6 +342,7 @@ class MainActivity : ComponentActivity() {
 
                             "main" -> {
                                 MyTopAppBar(
+                                    ui = ui,
                                     currentPage = currentPage,
                                     isSearchBarEnabled = isSearchBarEnabled,
                                     context = context,
@@ -334,6 +353,7 @@ class MainActivity : ComponentActivity() {
                                     navigationIconColor = navigationIconColor
                                 )
                                 MainColumn(
+                                    ui = ui,
                                     isSearchBarEnabled = isSearchBarEnabled,
                                     currentLanguage = currentLanguage,
                                     isTraceMapEnabled = isTraceMapEnabled,
@@ -369,6 +389,7 @@ class MainActivity : ComponentActivity() {
 
                             "about" -> {
                                 AboutPage(
+                                    ui = ui,
                                     currentPage = currentPage,
                                     borderColor = borderColor,
                                     genericTextColor = genericTextColor,
@@ -387,7 +408,8 @@ class MainActivity : ComponentActivity() {
 
 
 @Composable
-fun AboutPage(
+internal fun AboutPage(
+    ui: UiStrings,
     currentPage: MutableState<String>,
     borderColor: MutableState<Color>,
     genericTextColor: MutableState<Color>,
@@ -410,7 +432,11 @@ fun AboutPage(
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = { currentPage.value = "main" }) {
-            Icon(Icons.Filled.Home, contentDescription = "Home", tint = navigationIconColor.value)
+            Icon(
+                Icons.Filled.Home,
+                contentDescription = ui[UiText.Home],
+                tint = navigationIconColor.value
+            )
         }
     }
     Spacer(modifier = Modifier.height(8.dp))
@@ -418,11 +444,12 @@ fun AboutPage(
     Column(modifier = Modifier.verticalScroll(scrollState)) {
         Text(
             color = genericTextColor.value,
-            text = "NextTraceroute version " +
-                    BuildConfig.VERSION_NAME + ", an Android traceroute app using Nexttrace API\n" +
-                    "Copyright (C) 2024-2026 surfaceocean\n" +
-                    "Email: r2qb8uc5@protonmail.com\n" +
-                    "GitHub: https://github.com/nxtrace/NextTraceroute\n" +
+            text = ui.format(
+                UiText.AboutIntro,
+                BuildConfig.VERSION_NAME,
+                "r2qb8uc5@protonmail.com",
+                "https://github.com/nxtrace/NextTraceroute"
+            ) + "\n" +
                     "This program is free software: you can redistribute it and/or modify\n" +
                     "it under the terms of the GNU General Public License as published by\n" +
                     "the Free Software Foundation, either version 3 of the License, or\n" +
@@ -454,7 +481,8 @@ fun AboutPage(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MyTopAppBar(
+internal fun MyTopAppBar(
+    ui: UiStrings,
     modifier: Modifier = Modifier,
     currentPage: MutableState<String>,
     isSearchBarEnabled: MutableState<Boolean>,
@@ -477,7 +505,7 @@ fun MyTopAppBar(
         ),
         title = {
             Text(
-                "NextTraceroute",
+                ui[UiText.AppName],
                 style = TextStyle(
                     fontSize = 20.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -494,7 +522,7 @@ fun MyTopAppBar(
             ) {
                 Icon(
                     Icons.Filled.MoreVert,
-                    contentDescription = "More",
+                    contentDescription = ui[UiText.More],
                     tint = navigationIconColor.value
                 )
             }
@@ -507,7 +535,7 @@ fun MyTopAppBar(
                     modifier = Modifier.background(backgroundColor.value),
                     text = {
                         Text(
-                            "Settings",
+                            ui[UiText.Settings],
                             color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
                         )
                     },
@@ -521,7 +549,7 @@ fun MyTopAppBar(
                     modifier = Modifier.background(backgroundColor.value),
                     text = {
                         Text(
-                            "History",
+                            ui[UiText.History],
                             color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
                         )
                     },
@@ -535,7 +563,7 @@ fun MyTopAppBar(
                     modifier = Modifier.background(backgroundColor.value),
                     text = {
                         Text(
-                            "About",
+                            ui[UiText.About],
                             color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
                         )
                     },
@@ -549,7 +577,7 @@ fun MyTopAppBar(
                     modifier = Modifier.background(backgroundColor.value),
                     text = {
                         Text(
-                            "Privacy Policy",
+                            ui[UiText.PrivacyPolicy],
                             color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
                         )
                     },
@@ -666,9 +694,26 @@ fun clearData(
 
 }
 
+@Composable
+internal fun rememberCopyText(ui: UiStrings): (UiText, String) -> Unit {
+    val clipboard = LocalClipboard.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    return remember(clipboard, context, ui, scope) {
+        { label, text ->
+            scope.launch {
+                val clip = ClipData.newPlainText(ui[label], text)
+                clipboard.setClipEntry(ClipEntry(clip))
+                Toast.makeText(context, ui[UiText.Copied], Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+
 //@Preview(showBackground = true)
 @Composable
-fun MainColumn(
+internal fun MainColumn(
+    ui: UiStrings,
     currentLanguage: MutableState<String>, isTraceMapEnabled: MutableState<Boolean>,
     maxTraceTTL: MutableIntState, traceTimeout: MutableState<String>,
     traceCount: MutableState<String>, tracerouteDNSServer: MutableState<String>,
@@ -707,9 +752,9 @@ fun MainColumn(
     val insertErrorText = remember { mutableStateOf("") }
     val coroutineScope = rememberCoroutineScope()
     val searchText = remember { mutableStateOf("") }
-    val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val copyText = rememberCopyText(ui)
     val keyboardController = LocalSoftwareKeyboardController.current
-    val trHandler = remember { TracerouteHandler() }
+    val trHandler = remember(ui) { TracerouteHandler(ui) }
 
 
     val preferredAPIIpPOW = remember { mutableStateOf("") }
@@ -847,6 +892,7 @@ fun MainColumn(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             SearchBar(
+                ui = ui,
                 onSearchResults = searchText,
                 modifier = Modifier.weight(1f),
                 isButtonClicked = isButtonClicked,
@@ -910,7 +956,7 @@ fun MainColumn(
                 )
 
             ) {
-                Text("Run")
+                Text(ui[UiText.Run])
             }
 
         }
@@ -929,10 +975,12 @@ fun MainColumn(
         }
         if (testText.value != "") {
             Text(text = testText.value, color = genericTextColor.value)
-//            clipboardManager.setPrimaryClip(ClipData.newPlainText("simple text",testText.value))
         }
-        if (nativePingCheckErrorText.value != "") {
-            Toast.makeText(context, nativePingCheckErrorText.value, Toast.LENGTH_LONG).show()
+        LaunchedEffect(nativePingCheckErrorText.value) {
+            if (nativePingCheckErrorText.value.isNotEmpty()) {
+                Toast.makeText(context, nativePingCheckErrorText.value, Toast.LENGTH_LONG).show()
+                nativePingCheckErrorText.value = ""
+            }
         }
 
         Row(
@@ -956,15 +1004,12 @@ fun MainColumn(
                         disabledContentColor = disabledContentColor.value
                     )
                 ) {
-                    Text("Map")
+                    Text(ui[UiText.Map])
                 }
             }
             Spacer(modifier = Modifier.width(8.dp))
             if (tracerouteThreadsIntList.all { it == 0 }) {
-                copyHistory.value = gridDataList.joinToString(
-                    separator = "\n",
-                    prefix = "Traceroute Result:\n" + "IP:" + searchText.value + "\n" + "Domain:" + currentDomain.value + "\n"
-                ) { layer ->
+                copyHistory.value = gridDataList.joinToString(separator = "\n") { layer ->
                     if (layer[0][0].value != "") {
                         layer.joinToString(separator = "\n") { row ->
                             row.joinToString(separator = ", ") { cell ->
@@ -977,11 +1022,10 @@ fun MainColumn(
                 }.trim()
                 Button(
                     onClick = {
-                        clipboardManager.setPrimaryClip(
-                            ClipData.newPlainText("simple text", copyHistory.value)
+                        copyText(
+                            UiText.CopyResult,
+                            ui.traceResult(searchText.value, currentDomain.value, copyHistory.value)
                         )
-                        Toast.makeText(context, "Copied!", Toast.LENGTH_SHORT).show()
-
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = buttonEnabledColor.value,
@@ -990,7 +1034,7 @@ fun MainColumn(
                         disabledContentColor = disabledContentColor.value
                     )
                 ) {
-                    Text("Copy Result")
+                    Text(ui[UiText.CopyResult])
                 }
             }
         }
@@ -1058,7 +1102,7 @@ fun MainColumn(
         ) {
             itemsIndexed(items = gridDataList) { _, gridDataListItem ->
                 //for ((gridDataListItemIndex, gridDataListItem) in gridDataList.withIndex()) {
-                for ((gridDataIndex, gridDataItem) in gridDataListItem.withIndex()) {
+                for ([gridDataIndex, gridDataItem] in gridDataListItem.withIndex()) {
                     val arrangementForOneColumn =
                         remember { mutableStateOf(Arrangement.SpaceBetween) }
                     if (gridDataItem.size == 1) {
@@ -1070,7 +1114,7 @@ fun MainColumn(
                         horizontalArrangement = arrangementForOneColumn.value,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        for ((colIndex, item) in gridDataItem.withIndex()) {
+                        for ([colIndex, item] in gridDataItem.withIndex()) {
 //                            var uGridIndex = remember { mutableIntStateOf(
 //                                gridDataListItemIndex*100+gridDataIndex*10+colIndex) }
                             val colorForSpecialUse = remember {
@@ -1091,20 +1135,13 @@ fun MainColumn(
                                 modifier = Modifier
                                     .padding(8.dp)
                                     //.border(1.dp, genericTextColor.value, RoundedCornerShape(4.dp))
-                                    .pointerInput(item) {
+                                    .pointerInput(item, copyText) {
                                         detectTapGestures(
                                             onLongPress = {
-                                                clipboardManager.setPrimaryClip(
-                                                    ClipData.newPlainText(
-                                                        "simple text",
-                                                        item.value
-                                                    )
+                                                copyText(
+                                                    UiText.ClipboardText,
+                                                    item.value
                                                 )
-                                                Toast.makeText(
-                                                    context,
-                                                    "Copied!",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
                                             },
                                             onTap = {
                                                 if (item.value != "*" && item.value != "") {
@@ -1154,7 +1191,8 @@ fun MainColumn(
 
 
 @Composable
-fun SearchBar(
+internal fun SearchBar(
+    ui: UiStrings,
     modifier: Modifier = Modifier,
     onSearchResults: MutableState<String>,
     isSearchBarEnabled: MutableState<Boolean>,
@@ -1195,7 +1233,7 @@ fun SearchBar(
         leadingIcon = {
             Icon(
                 imageVector = Icons.Default.Search,
-                contentDescription = null
+                contentDescription = ui[UiText.Search]
             )
         },
         colors = TextFieldDefaults.colors(
@@ -1207,7 +1245,7 @@ fun SearchBar(
             focusedIndicatorColor = buttonEnabledColor.value
         ),
         placeholder = {
-            Text("Insert Host, IPv4 or IPv6", color = genericTextColor.value)
+            Text(ui[UiText.SearchHint], color = genericTextColor.value)
         },
         modifier = modifier
             .fillMaxWidth()

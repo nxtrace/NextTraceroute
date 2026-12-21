@@ -83,6 +83,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.milliseconds
 
 
 const val MAGIC_NEGATIVE_INT = -114514
@@ -140,7 +141,7 @@ val RESERVED_IPV6_CIDR = mapOf(
 )
 
 
-class TracerouteHandler {
+internal class TracerouteHandler(private val ui: UiStrings) {
 
 
     fun testNativePing(
@@ -166,12 +167,11 @@ class TracerouteHandler {
         if (v4Status.value && v6Status.value) {
             errorText.value = ""
         } else if (v4Status.value) {
-            errorText.value = "IPv6 native ping failed! Using linux api instead. (Unstable)"
+            errorText.value = ui[UiText.PingV6Failed]
         } else if (v6Status.value) {
-            errorText.value = "IPv4 native ping failed! Using linux api instead. (Unstable)"
+            errorText.value = ui[UiText.PingV4Failed]
         } else {
-            errorText.value =
-                "IPv4 and IPv6 native ping failed! Using linux api instead. (Unstable)"
+            errorText.value = ui[UiText.PingBothFailed]
         }
 
     }
@@ -443,7 +443,7 @@ class TracerouteHandler {
                             delay(timeMillis = 200)
 
                             var notFinishedCursor = 1919810
-                            for ((index, item) in gridDataList.withIndex()) {
+                            for ([index, item] in gridDataList.withIndex()) {
 
                                 if (item[0][1].value != "*" && item[0][1].value != "" && item[0][2].value != "*") {
                                     var maxAPIRetries = 10
@@ -690,7 +690,7 @@ class TracerouteHandler {
                                             }
                                             return@launch
                                         }
-                                        delay(500)
+                                        delay(500.milliseconds)
                                     }
 
 
@@ -723,6 +723,10 @@ class TracerouteHandler {
         }
     }
 
+
+    private fun apiError(status: Int, message: String): String =
+        if (status == 429) ui[UiText.RateLimited]
+        else ui.format(UiText.ApiError, message.ifBlank { status.toString() })
 
     @Composable
     fun APIPOWHandler(
@@ -916,12 +920,13 @@ class TracerouteHandler {
                                                         }
                                                         return@launch
                                                     } else {
-                                                        delay(500)
+                                                        delay(500.milliseconds)
                                                         continue
                                                     }
                                                 } else {
-                                                    testAPIText.value = submitPOWData
-                                                    delay(500)
+                                                    testAPIText.value =
+                                                        apiError(submitPOWCall.code, submitPOWData)
+                                                    delay(500.milliseconds)
                                                     continue
                                                 }
                                             } catch (e: Exception) {
@@ -934,20 +939,20 @@ class TracerouteHandler {
 
 
                                         } else {
-                                            delay(500)
+                                            delay(500.milliseconds)
                                             continue
                                         }
 
                                     } else {
-                                        testAPIText.value = getPOWData
-                                        delay(500)
+                                        testAPIText.value = apiError(getPOWCall.code, getPOWData)
+                                        delay(500.milliseconds)
                                         continue
                                     }
 
 
                                 } catch (e: Exception) {
                                     Log.e("APIPowHandler", "", e)
-                                    delay(200)
+                                    delay(200.milliseconds)
                                     continue
                                 }
                             }
@@ -1012,16 +1017,16 @@ class TracerouteHandler {
 
         ) {
 
-        val inputType = remember { mutableStateOf("") }
+        val target = insertion.value
+        val inputType = identifyInput(target)
+        val hopCount = maxTTL.intValue
+        val lastHopCursor = remember(target, hopCount) { mutableIntStateOf(114514) }
+        val nativeStatus = remember(target, hopCount) {
+            List(hopCount) { mutableIntStateOf(0) }
+        }
 
-        inputType.value = identifyInput(insertion.value)
-        //pingPlaceText.value= testNativePing()
-        val lastHopCursor = remember { mutableIntStateOf(114514) }
-        lastHopCursor.intValue = 114514
-        var nativeStatus = remember { MutableList(maxTTL.intValue) { mutableIntStateOf(0) } }
-        if (inputType.value == IPV4_IDENTIFIER) {
-            nativeStatus = MutableList(maxTTL.intValue) { mutableIntStateOf(0) }
-            for ((index, item) in gridDataList.withIndex()) {
+        if (inputType == IPV4_IDENTIFIER) {
+            for ([index, item] in gridDataList.withIndex()) {
                 LaunchedEffect(Unit) {
                     scope.launch(Dispatchers.IO) {
                         val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
@@ -1063,9 +1068,8 @@ class TracerouteHandler {
             }
 
 
-        } else if (inputType.value == IPV6_IDENTIFIER) {
-            nativeStatus = MutableList(maxTTL.intValue) { mutableIntStateOf(0) }
-            for ((index, item) in gridDataList.withIndex()) {
+        } else if (inputType == IPV6_IDENTIFIER) {
+            for ([index, item] in gridDataList.withIndex()) {
                 LaunchedEffect(Unit) {
                     scope.launch(Dispatchers.IO) {
                         val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
@@ -1106,7 +1110,7 @@ class TracerouteHandler {
             }
 
 
-        } else if (inputType.value == HOSTNAME_IDENTIFIER) {
+        } else if (inputType == HOSTNAME_IDENTIFIER) {
             isDNSInProgress.value = true
             val dnsThreadsList = mutableListOf(0)
             ResolveHandler(
@@ -1140,8 +1144,7 @@ class TracerouteHandler {
                     isDNSInProgress.value = false
                     if (multipleIps.isEmpty()) {
 
-                        insertErrorText.value =
-                            "No DNS response yet! Check hostname and DNS setting!"
+                        insertErrorText.value = ui[UiText.NoDnsResponse]
                         isSearchBarEnabled.value = true
                     }
                     threadMutex.withLock {
@@ -1155,10 +1158,10 @@ class TracerouteHandler {
                 }
             }
         } else {
-            Toast.makeText(context, "Invalid input! Wait 2 Seconds", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, ui[UiText.InvalidInput], Toast.LENGTH_LONG).show()
         }
 
-        if (inputType.value == IPV4_IDENTIFIER || inputType.value == IPV6_IDENTIFIER) {
+        if (inputType == IPV4_IDENTIFIER || inputType == IPV6_IDENTIFIER) {
 
             LaunchedEffect(Unit) {
                 scope.launch(Dispatchers.IO) {
@@ -2052,7 +2055,7 @@ class TracerouteHandler {
 
 
     ) {
-        for ((index, item) in gridDataList.withIndex()) {
+        for ([index, item] in gridDataList.withIndex()) {
             if ((identifyInput(item[0][1].value) == "IPv4" || identifyInput(item[0][1].value) == "IPv6") && item[0][1].value != singleHopCursor[index].value) {
                 //prevent duplicate recompose
                 singleHopCursor[index].value = item[0][1].value
@@ -2501,7 +2504,7 @@ class TracerouteHandler {
         } else {
             return ""
         }
-        for ((cidr, name) in currentCIDRMap) {
+        for ([cidr, name] in currentCIDRMap) {
             val subnet = try {
                 IPAddressString(cidr).toAddress()
             } catch (e: AddressStringException) {

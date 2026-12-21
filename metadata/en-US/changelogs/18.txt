@@ -1,0 +1,6 @@
+1. minSDK from 23 to 24 due to Gson requirements
+2. Preview color preset in settings
+3. Optimize i18n
+4. Add Chinese Language
+5. Optimize clipboard
+6. Remove deprecated origin-fallback.nxtrace.org to api.nxtrace.org
