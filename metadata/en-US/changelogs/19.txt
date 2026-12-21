@@ -1,0 +1,1 @@
+1. Enable R8 DEX code optimization on AAB only to both meet Google's and F-Droid's requirements

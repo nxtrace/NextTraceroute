@@ -23,6 +23,17 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+// Keep APKs reproducible. Android Studio requests bundleRelease for a signed AAB.
+val requestedTasks = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }
+val bundleTasks = setOf("bundle", "bundleRelease", "packageReleaseBundle", "signReleaseBundle")
+val apkTasks = setOf("assemble", "assembleRelease", "packageRelease", "installRelease", "build")
+val optimizeBundle = requestedTasks.any(bundleTasks::contains)
+
+// Both formats share the same release DEX within one Gradle invocation.
+if (optimizeBundle && requestedTasks.any(apkTasks::contains)) {
+    throw GradleException("Run assembleRelease and bundleRelease in separate Gradle invocations.")
+}
+
 extensions.configure<ApplicationExtension> {
     signingConfigs {
         create("release") {
@@ -47,8 +58,8 @@ extensions.configure<ApplicationExtension> {
         minSdk = 24
         //noinspection OldTargetApi
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.1.8"
+        versionCode = 19
+        versionName = "0.1.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -59,7 +70,8 @@ extensions.configure<ApplicationExtension> {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = optimizeBundle
+            isShrinkResources = optimizeBundle
             signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
