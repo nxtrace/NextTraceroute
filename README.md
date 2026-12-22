@@ -57,11 +57,11 @@ The following are all the social media and contact methods of the main maintaine
 
 # Example Screenshot
 
-![main_en](./pic/main_en.jpg)
-![main_cn](./pic/main_cn.jpg)
+![main_en](./pic/main_en.png)
+![main_cn](./pic/main_cn.png)
 ![settings_en](./pic/settings_en.png)
 ![settings_cn](./pic/settings_cn.png)
-![history](./pic/history.jpg)
+![history](./pic/history.png)
 
 # LICENSE
 ```

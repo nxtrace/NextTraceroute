@@ -1,6 +1,8 @@
 package com.surfaceocean.nexttraceroute
 
 import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
+import com.google.gson.JsonParser
 import java.util.Locale
 
 // Both the v3 WebSocket and v4 HTTP API return the same GeoIP fields.
@@ -8,6 +10,27 @@ internal class HopGeo(
     private val data: JsonObject = JsonObject(),
     private val reserved: String = ""
 ) {
+    companion object {
+        fun forQuery(ip: String, response: String): HopGeo? {
+            val json = try {
+                JsonParser.parseString(response)
+            } catch (_: JsonParseException) {
+                return null
+            }
+            if (!json.isJsonObject || json.asJsonObject.has("error")) return null
+            val data = json.asJsonObject
+            val reply = data.get("ip") ?: return null
+            if (!reply.isJsonPrimitive || !reply.asJsonPrimitive.isString || !sameIp(
+                    ip,
+                    reply.asString
+                )
+            ) {
+                return null
+            }
+            return HopGeo(data)
+        }
+    }
+
     private fun field(key: String) = data[key]?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
 
     private fun coordinate(key: String): Number =

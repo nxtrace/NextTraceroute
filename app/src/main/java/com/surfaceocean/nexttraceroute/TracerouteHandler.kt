@@ -36,32 +36,24 @@ package com.surfaceocean.nexttraceroute
 
 
 import android.content.Context
-import android.util.Base64
 import android.util.Log
 import android.widget.Toast
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import inet.ipaddr.AddressStringException
 import inet.ipaddr.IPAddress
 import inet.ipaddr.IPAddressString
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
@@ -72,34 +64,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import org.xbill.DNS.AAAARecord
-import org.xbill.DNS.ARecord
-import org.xbill.DNS.Address
-import org.xbill.DNS.CNAMERecord
-import org.xbill.DNS.Cache
-import org.xbill.DNS.DClass
-import org.xbill.DNS.Lookup
-import org.xbill.DNS.PTRRecord
-import org.xbill.DNS.SimpleResolver
-import org.xbill.DNS.Type
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
 import java.math.BigInteger
-import java.net.InetAddress
-import java.net.UnknownHostException
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.regex.Pattern
-import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 
-
 const val MAGIC_NEGATIVE_INT = -114514
-const val IPV4_IDENTIFIER = "IPv4"
-const val IPV6_IDENTIFIER = "IPv6"
-const val HOSTNAME_IDENTIFIER = "Hostname"
 const val ERROR_IDENTIFIER = "ERR"
 const val MAGIC_UUID = "e3ee9949-bd5f-401c-8a57-395a98ed40ee"
 
@@ -150,19 +122,16 @@ val RESERVED_IPV6_CIDR = mapOf(
     "fc00::/7" to "RFC4193"
 )
 
-
-// OkHttp also calls this for redirect targets. Only the configured API host
-// should use the address override or the IP chosen by the connection probe.
-private fun Dns.forApiHost(host: String, addresses: () -> List<String>) = Dns { requestedHost ->
-    val name = requestedHost.removeSuffix(".")
-    when {
-        name.equals(host.removeSuffix("."), ignoreCase = true) ->
-            addresses().map { Address.getByAddress(it) }
-
-        Address.isDottedQuad(name) || ':' in name -> listOf(Address.getByAddress(name))
-        else -> lookup(name)
-    }.ifEmpty { throw UnknownHostException(requestedHost) }
+private val reservedNetworks by lazy {
+    (RESERVED_IPV4_CIDR + RESERVED_IPV6_CIDR).map { [cidr, label] ->
+        IPAddressString(cidr).toAddress() to label
+    }
 }
+
+private fun reservedIPFilter(address: IPAddress): String? =
+    reservedNetworks.firstOrNull { [network, _] ->
+        network.ipVersion == address.ipVersion && network.contains(address)
+    }?.second
 
 internal class TracerouteHandler(private val ui: UiStrings) {
 
@@ -237,34 +206,19 @@ internal class TracerouteHandler(private val ui: UiStrings) {
     }
 
     private fun nativeGetHopIPv6(inputText: String): String {
-        val linePattern = "(?i).*exceeded.*".toRegex()
-        val unreachablePattern = "(?i).*unreachable.*".toRegex()
-        //val fromPattern = ("(?i)from\\s+([0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{0,4}){1,7}|::|([0-9a-fA-F]{1,4}:){1,6}:|:(:[0-9a-fA-F]{1,4}){1,6})").toRegex()
-        val fromPattern = ("(?i)from\\s+([^\\s]*)\\s").toRegex()
-        val lines = inputText.lines().filter { linePattern.containsMatchIn(it) }
-        for (line in lines) {
-            val match1 = fromPattern.find(line)
-            if (match1 != null) {
-                return match1.groupValues[1].trim()
-            }
+        val from = Regex("""(?i)\bfrom\s+(\S+)""")
+        var response = "*"
+        for (line in inputText.lineSequence()) {
+            if (line.contains("unreachable", ignoreCase = true)) continue
+            val token = from.find(line)?.groupValues?.get(1)?.substringBefore('%') ?: continue
+            // ping6 may add a colon after the sender. It may also be part of the IP.
+            val ip = if (literalIp(token) != null) token else token.removeSuffix(":")
+            if (literalIp(ip)?.isIPv6 != true) continue
+            if (line.contains("exceeded", ignoreCase = true)) return ip
+            if (response == "*") response = ip
         }
-        //drop unreachable
-        val notUnreachableLines =
-            inputText.lines().filter { !unreachablePattern.containsMatchIn(it) }
-        for (line in notUnreachableLines) {
-            val match2 = fromPattern.find(line)
-            if (match2 != null) {
-                var match2Result = match2.groupValues[1].trim()
-                if (match2Result.isNotEmpty()) {
-                    match2Result = match2Result.dropLast(1)
-                }
-                return match2Result
-            }
-        }
-        return "*"
-
+        return response
     }
-
 
     private fun rho(challenge: BigInteger): BigInteger {
         val two = BigInteger.valueOf(2L)
@@ -300,2134 +254,276 @@ internal class TracerouteHandler(private val ui: UiStrings) {
     }
 
 
-    @Composable
-    fun MainWSHandler(
-        threadMutex: Mutex,
-        tracerouteThreadsIntList: MutableList<Int>,
-        scope: CoroutineScope,
-        apiHostName: MutableState<String>,
-        preferredAPIIp: MutableState<String>,
-        apiDns: Dns,
-        apiToken: MutableState<String>,
-        gridDataList: MutableList<MutableList<MutableList<MutableState<String>>>>,
-        recordHop: (Int, String, HopGeo) -> Unit,
-        insertion: MutableState<String>, //testAPIText: MutableState<String>,
-        isAPIFinished: MutableState<Boolean>,
-    ) {
-        LaunchedEffect(Unit) {
-            scope.launch(Dispatchers.IO) {
-                //ggbang
-                val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.add(uniqueID)
-                }
-                var maxBootRetries = 40
-                while (maxBootRetries >= 0) {
-                    delay(timeMillis = 500)
-                    if (apiToken.value != "" && preferredAPIIp.value != "") {
-                        break
-                    }
-                    maxBootRetries -= 1
-                }
+    private val userAgent =
+        "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME
 
-                if (maxBootRetries < 0) {
-                    isAPIFinished.value = true
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.indices.forEach { index ->
-                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                tracerouteThreadsIntList[index] = 0
-                            }
-                        }
-                        tracerouteThreadsIntList.add(0)
-                    }
-                    return@launch
-                }
-
-                val wsTempDataMap: MutableMap<String, Any> = mutableMapOf(
-                    "currentIP" to "",
-                    "currentIndex" to 114514,
-                    "isApiSuccessful" to false
-                )
-                var maxReconnects = 5
-                while (maxReconnects > 0) {
-                    try {
-                        val client = OkHttpClient.Builder()
-                            .connectTimeout(5, TimeUnit.SECONDS)
-                            .readTimeout(5, TimeUnit.SECONDS)
-                            .writeTimeout(5, TimeUnit.SECONDS)
-                            .pingInterval(5, TimeUnit.SECONDS)
-                            .dns(apiDns)
-                            .build()
-                        val getAPIHeaders = mapOf(
-                            "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
-                            "Authorization" to "Bearer " + apiToken.value,
-                        )
-                        val getAPIURL = "wss://" + apiHostName.value + "/v3/ipGeoWs"
-                        val getPOWRequest = Request.Builder()
-                            .url(getAPIURL)
-                        getAPIHeaders.forEach { (key, value) ->
-                            getPOWRequest.addHeader(key, value)
-                        }
-                        val requestBuilder = getPOWRequest.build()
-                        val webSocketListener = object : WebSocketListener() {
-                            override fun onMessage(webSocket: WebSocket, text: String) {
-                                if (text != "" && wsTempDataMap["currentIP"] != "" && wsTempDataMap["currentIndex"] != 114514) {
-                                    val geo = HopGeo(JsonParser.parseString(text).asJsonObject)
-                                    recordHop(
-                                        wsTempDataMap["currentIndex"] as Int,
-                                        wsTempDataMap["currentIP"] as String,
-                                        geo
-                                    )
-                                    wsTempDataMap["isApiSuccessful"] = true
-                                }
-
-                            }
-
-                        }
-
-                        val webSocketReq = client.newWebSocket(requestBuilder, webSocketListener)
-                        delay(timeMillis = 2000)
-                        var targetCursor = 114514
-                        var stopSignal = false
-                        while (!stopSignal) {
-                            delay(timeMillis = 200)
-
-                            var notFinishedCursor = 1919810
-                            for ([index, item] in gridDataList.withIndex()) {
-
-                                if (item[0][1].value != "*" && item[0][1].value != "" && item[0][2].value != "*") {
-                                    var maxAPIRetries = 10
-                                    wsTempDataMap["currentIP"] = item[0][1].value
-                                    wsTempDataMap["currentIndex"] = index
-                                    wsTempDataMap["isApiSuccessful"] = false
-                                    val reservedCIDRReturn = reservedIPFilter(item[0][1].value)
-                                    if (reservedCIDRReturn == "") {
-                                        webSocketReq.send(wsTempDataMap["currentIP"] as String)
-                                    } else {
-                                        recordHop(
-                                            index,
-                                            item[0][1].value,
-                                            HopGeo(reserved = reservedCIDRReturn)
-                                        )
-                                        wsTempDataMap["isApiSuccessful"] = true
-
-                                    }
-                                    while (maxAPIRetries > 0) {
-                                        delay(timeMillis = 200)
-                                        //testAPIText.value=item[0][1].value+wsTempDataMap["currentIP"].toString()+" "+wsTempDataMap["currentIndex"].toString()+" "+wsTempDataMap["isApiSuccessful"].toString()+" "+System.currentTimeMillis().toString()
-                                        if (wsTempDataMap["isApiSuccessful"] == true) {
-                                            wsTempDataMap["currentIP"] = ""
-                                            wsTempDataMap["currentIndex"] = 114514
-                                            wsTempDataMap["isApiSuccessful"] = false
-                                            break
-                                        }
-                                        maxAPIRetries -= 1
-                                    }
-                                    if (maxAPIRetries <= 0) {
-                                        item[0][2].value = "*"
-                                        wsTempDataMap["currentIP"] = ""
-                                        wsTempDataMap["currentIndex"] = 114514
-                                        wsTempDataMap["isApiSuccessful"] = false
-                                    }
-
-                                }
-
-
-
-                                if (item[0][1].value == insertion.value) {
-                                    targetCursor = index
-                                }
-                                if (item[0][1].value == "" || (item[0][1].value != "" && item[0][1].value != "*" && item[0][2].value == "")) {
-                                    if (index < notFinishedCursor) {
-                                        notFinishedCursor = index
-                                    }
-
-                                }
-                            }
-                            //testAPItext.value=wsTempDataMap["currentIP"]as String+" "+notFinishedCursor.toString()+" "+targetCursor.toString()+ "  " + System.currentTimeMillis().toString()
-                            if (notFinishedCursor > targetCursor) {
-                                webSocketReq.close(1000, "oh, I'm coming")
-                                stopSignal = true
-                                maxReconnects = 0
-                                isAPIFinished.value = true
-                            }
-                        }
-
-
-                    } catch (e: Exception) {
-                        Log.e("mainWSHandler", "", e)
-                        maxReconnects -= 1
-                        delay(timeMillis = 1000)
-                        continue
-
-                    }
-                }
-
-
-                isAPIFinished.value = true
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.indices.forEach { index ->
-                        if (tracerouteThreadsIntList[index] == uniqueID) {
-                            tracerouteThreadsIntList[index] = 0
-                        }
-                    }
-                    tracerouteThreadsIntList.add(0)
-                }
-
-
-            }
-        }
-
-    }
-
-    @Composable
-    fun APIDNSHandler(//testAPIText: MutableState<String>,
-        threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>, scope: CoroutineScope,
-        redirectDns: Dns,
-        tracerouteDNSServer: MutableState<String>,
-        apiHostName: MutableState<String>, apiDNSName: MutableState<String>,
-        preferredAPIIp: MutableState<String>, apiDNSList: MutableList<String>,
-        apiToken: MutableState<String>, currentDOHServer: MutableState<String>,
-        currentDNSMode: MutableState<String>
-    ) {
-
-        if (preferredAPIIp.value == "") {
-            val apiMutex = Mutex()
-            val apiMutexList = mutableListOf(0)
-            ResolveHandler(
-                threadMutex = apiMutex, tracerouteThreadsIntList = apiMutexList,
-                scope = scope,
-                name = apiDNSName.value, tracerouteDNSServer = tracerouteDNSServer,
-                multipleIps = apiDNSList, multipleIpStateMode = false,
-                currentDNSMode = currentDNSMode,
-                currentDOHServer = currentDOHServer
-            )
-
-            LaunchedEffect(Unit) {
-                scope.launch(Dispatchers.IO) {
-                    val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.add(uniqueID)
-                    }
-                    //delay(timeMillis = 1000)
-                    //it starts after DNS resolution finished
-                    var maxTriesOfAPIToken = 20
-                    while (maxTriesOfAPIToken >= 0) {
-                        delay(timeMillis = 500)
-                        if (apiMutexList.all { it == 0 } && apiToken.value != "") {
-                            break
-                        }
-                        maxTriesOfAPIToken -= 1
-                    }
-
-                    if (maxTriesOfAPIToken < 0) {
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.indices.forEach { index ->
-                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                    tracerouteThreadsIntList[index] = 0
-                                }
-                            }
-                            tracerouteThreadsIntList.add(0)
-                        }
-                        return@launch
-                    }
-                    var maxTriesOfAPIDNS = 3
-                    while (maxTriesOfAPIDNS >= 0) {
-                        if (preferredAPIIp.value != "" && apiToken.value != "") {
-                            break
-                        }
-                        if (apiDNSList.isNotEmpty()) {
-                            if (preferredAPIIp.value != "" && apiToken.value != "") {
-                                break
-                            }
-                            for (i in apiDNSList) {
-                                if (preferredAPIIp.value != "" && apiToken.value != "") {
-                                    break
-                                }
-                                try {
-                                    //get first usable ip and test ws
-                                    var isRequestSuccessful = false
-                                    val client = OkHttpClient.Builder()
-                                        .connectTimeout(5, TimeUnit.SECONDS)
-                                        .readTimeout(5, TimeUnit.SECONDS)
-                                        .writeTimeout(5, TimeUnit.SECONDS)
-                                        .dns(redirectDns.forApiHost(apiHostName.value) { listOf(i) })
-                                        .build()
-                                    val getAPIHeaders = mapOf(
-                                        "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
-                                        "Authorization" to "Bearer " + apiToken.value,
-                                    )
-                                    val getAPIURL = "wss://" + apiHostName.value + "/v3/ipGeoWs"
-                                    val getPOWRequest = Request.Builder()
-                                        .url(getAPIURL)
-                                    getAPIHeaders.forEach { (key, value) ->
-                                        getPOWRequest.addHeader(key, value)
-                                    }
-                                    val requestBuilder = getPOWRequest.build()
-                                    val webSocketListener = object : WebSocketListener() {
-                                        override fun onOpen(
-                                            webSocket: WebSocket,
-                                            response: Response
-                                        ) {
-                                            webSocket.send("1.1.1.1")
-                                        }
-
-                                        override fun onMessage(webSocket: WebSocket, text: String) {
-                                            val jsonData =
-                                                JsonParser.parseString(text).asJsonObject.getAsJsonPrimitive(
-                                                    "ip"
-                                                ).asString
-                                            if (jsonData != null) {
-                                                preferredAPIIp.value = i
-                                                isRequestSuccessful = true
-                                            }
-
-                                        }
-                                    }
-                                    val webSocketReq =
-                                        client.newWebSocket(requestBuilder, webSocketListener)
-                                    for (j in 1..5) {
-                                        if (isRequestSuccessful) {
-                                            webSocketReq.close(1000, "oh, I'm coming$j")
-                                            maxTriesOfAPIDNS = -1
-                                            threadMutex.withLock {
-                                                tracerouteThreadsIntList.indices.forEach { index ->
-                                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                                        tracerouteThreadsIntList[index] = 0
-                                                    }
-                                                }
-                                                tracerouteThreadsIntList.add(0)
-                                            }
-                                            return@launch
-                                        }
-                                        delay(500.milliseconds)
-                                    }
-
-
-                                } catch (e: Exception) {
-                                    Log.e("APIDNSHandler", "", e)
-                                    delay(timeMillis = 200)
-                                    continue
-                                }
-                            }
-                        } else {
-                            maxTriesOfAPIDNS -= 1
-                            delay(timeMillis = 200)
-                        }
-                        delay(timeMillis = 200)
-                    }
-
-
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.indices.forEach { index ->
-                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                tracerouteThreadsIntList[index] = 0
-                            }
-                        }
-                        tracerouteThreadsIntList.add(0)
-                    }
-                }
-            }
-
-
-        }
-    }
-
+    private fun client(dns: Dns) = OkHttpClient.Builder()
+        .dns(dns)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .build()
 
     private fun apiError(status: Int, message: String): String =
         if (status == 429) ui[UiText.RateLimited]
         else ui.format(UiText.ApiError, message.ifBlank { status.toString() })
 
-    @Composable
-    fun APIPOWHandler(
-        testAPIText: MutableState<String>,
-        threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>, scope: CoroutineScope,
-        redirectDns: Dns,
-        tracerouteDNSServer: MutableState<String>,
-        apiHostNamePOW: MutableState<String>, apiDNSNamePOW: MutableState<String>,
-        preferredAPIIpPOW: MutableState<String>, apiDNSListPOW: MutableList<String>,
-        apiToken: MutableState<String>, currentDOHServer: MutableState<String>,
-        currentDNSMode: MutableState<String>
-    ) {
-
-        if (preferredAPIIpPOW.value == "") {
-            val powMutex = Mutex()
-            val powMutexList = mutableListOf(0)
-            ResolveHandler(
-                threadMutex = powMutex, tracerouteThreadsIntList = powMutexList,
-                scope = scope,
-                name = apiDNSNamePOW.value, tracerouteDNSServer = tracerouteDNSServer,
-                multipleIps = apiDNSListPOW, multipleIpStateMode = false,
-                currentDNSMode = currentDNSMode,
-                currentDOHServer = currentDOHServer
-            )
-
-            LaunchedEffect(Unit) {
-                scope.launch(Dispatchers.IO) {
-                    val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.add(uniqueID)
-                    }
-                    delay(timeMillis = 100)
-                    //it starts after DNS resolution finished
-                    var maxDNSRetries = 20
-                    var isPowThreadsDone = false
-                    while (maxDNSRetries >= 0) {
-                        powMutex.withLock {
-                            if (powMutexList.all { it == 0 }) {
-                                isPowThreadsDone = true
-                            }
+    private suspend fun apiToken(
+        dns: TraceDns,
+        host: String,
+        address: String,
+        error: MutableState<String>
+    ): String? = withContext(Dispatchers.IO) {
+        val candidates = dns.resolve(address)
+        if (candidates.isEmpty()) return@withContext null
+        repeat(4) {
+            for (candidate in candidates) {
+                val http = client(dns.forHost(host, candidate.hostAddress ?: continue))
+                fun send(path: String, body: String? = null): JsonObject? {
+                    val request = Request.Builder()
+                        .url("https://$host/v3/challenge/$path")
+                        .header("User-Agent", userAgent)
+                    if (body != null) request.post(body.toRequestBody("application/json".toMediaType()))
+                    http.newCall(request.build()).execute().use { response ->
+                        val text = response.body.string()
+                        if (!response.isSuccessful) {
+                            error.value = apiError(response.code, text)
+                            return null
                         }
-                        if (isPowThreadsDone) {
-                            break
-                        }
-                        delay(timeMillis = 500)
-                        maxDNSRetries -= 1
-                    }
-                    if (maxDNSRetries < 0) {
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.indices.forEach { index ->
-                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                    tracerouteThreadsIntList[index] = 0
-                                }
-                            }
-                            tracerouteThreadsIntList.add(0)
-                            return@launch
-                        }
-                    }
-                    var maxTriesOfAPIDNS = 3
-                    while (maxTriesOfAPIDNS >= 0) {
-                        if (preferredAPIIpPOW.value != "" && apiToken.value != "") {
-                            break
-                        }
-                        if (apiDNSListPOW.isNotEmpty()) {
-                            if (preferredAPIIpPOW.value != "" && apiToken.value != "") {
-                                break
-                            }
-                            for (i in apiDNSListPOW) {
-                                if (preferredAPIIpPOW.value != "" && apiToken.value != "") {
-                                    break
-                                }
-                                try {
-                                    //get first usable ip and get pow token
-                                    val client = OkHttpClient.Builder()
-                                        .dns(redirectDns.forApiHost(apiHostNamePOW.value) { listOf(i) })
-                                        .connectTimeout(5, TimeUnit.SECONDS)
-                                        .readTimeout(5, TimeUnit.SECONDS)
-                                        .writeTimeout(5, TimeUnit.SECONDS)
-                                        .build()
-                                    val receivedPOWChallenge = mutableMapOf(
-                                        "challenge" to BigInteger.ZERO,
-                                        "request_id" to "",
-                                        "request_time" to ""
-                                    )
-                                    val getPOWHeaders = mapOf(
-                                        //"Authorization" to "Bearer ",
-                                        "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME
-                                    )
-                                    val getPOWURL =
-                                        "https://" + apiHostNamePOW.value + "/v3/challenge/request_challenge"
-                                    //val getPOWURL="http://192.168.3.17:55000/request_challenge"
-                                    val getPOWRequest = Request.Builder()
-                                        .url(getPOWURL)
-
-                                    getPOWHeaders.forEach { (key, value) ->
-                                        getPOWRequest.addHeader(key, value)
-                                    }
-                                    val requestBuilder = getPOWRequest.build()
-                                    val getPOWCall = client.newCall(requestBuilder).execute()
-                                    val getPOWData = getPOWCall.body.string()
-                                    if (getPOWCall.isSuccessful) {
-                                        testAPIText.value = ""
-                                        if (getPOWData != "") {
-                                            try {
-                                                val getPOWJsonElement =
-                                                    JsonParser.parseString(getPOWData).asJsonObject
-                                                receivedPOWChallenge["challenge"] = BigInteger(
-                                                    getPOWJsonElement.getAsJsonObject("challenge")
-                                                        .getAsJsonPrimitive("challenge").asString
-                                                )
-                                                receivedPOWChallenge["request_id"] =
-                                                    getPOWJsonElement.getAsJsonObject("challenge")
-                                                        .getAsJsonPrimitive("request_id").asString
-                                                receivedPOWChallenge["request_time"] =
-                                                    getPOWJsonElement.getAsJsonPrimitive("request_time").asString
-                                                //testAPIText.value=powHandler(BigInteger.valueOf(9)).toString()
-
-
-                                                val powAnswerList =
-                                                    powHandler(receivedPOWChallenge["challenge"] as BigInteger)
-                                                if (powAnswerList.size != 2) {
-                                                    Log.e(
-                                                        "APIPowHandler",
-                                                        "powAnswerListError$powAnswerList"
-                                                    )
-                                                    continue
-                                                }
-                                                val submitPOWAnswerList = mapOf(
-                                                    "challenge" to mapOf(
-                                                        "request_id" to receivedPOWChallenge["request_id"],
-                                                        "challenge" to receivedPOWChallenge["challenge"].toString(),
-                                                        //"challenge" to "",
-                                                    ),
-                                                    "answer" to listOf(
-                                                        powAnswerList[0].toString(),
-                                                        powAnswerList[1].toString()
-                                                    ),
-                                                    "request_time" to receivedPOWChallenge["request_time"]
-                                                )
-                                                val submitPOWAnswerJson =
-                                                    Gson().toJson(submitPOWAnswerList)
-                                                val submitPOWMediaType =
-                                                    "application/json".toMediaType()
-                                                val submitPOWBody =
-                                                    submitPOWAnswerJson.toRequestBody(
-                                                        submitPOWMediaType
-                                                    )
-                                                val submitPOWHeaders = mapOf(
-                                                    "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
-                                                    "Content-Length" to submitPOWBody.contentLength()
-                                                        .toString(),
-                                                    "Content-Type" to "application/json"
-                                                )
-                                                val submitPOWURL =
-                                                    "https://" + apiHostNamePOW.value + "/v3/challenge/submit_answer"
-                                                //val submitPOWURL="http://192.168.3.17:55000/submit_answer"
-                                                val submitPOWRequest = Request.Builder()
-                                                    .url(submitPOWURL).post(submitPOWBody)
-                                                submitPOWHeaders.forEach { (key, value) ->
-                                                    submitPOWRequest.addHeader(key, value)
-                                                }
-                                                val submitBuilder = submitPOWRequest.build()
-                                                val submitPOWCall =
-                                                    client.newCall(submitBuilder).execute()
-                                                val submitPOWData =
-                                                    submitPOWCall.body.string()
-                                                if (submitPOWCall.isSuccessful) {
-                                                    testAPIText.value = ""
-                                                    if (submitPOWData != "") {
-                                                        val submitPOWJsonElement =
-                                                            JsonParser.parseString(submitPOWData).asJsonObject
-                                                        apiToken.value =
-                                                            submitPOWJsonElement.getAsJsonPrimitive(
-                                                                "token"
-                                                            ).asString
-                                                        preferredAPIIpPOW.value = i
-                                                        maxTriesOfAPIDNS = -1
-                                                        threadMutex.withLock {
-                                                            tracerouteThreadsIntList.indices.forEach { index ->
-                                                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                                                    tracerouteThreadsIntList[index] =
-                                                                        0
-                                                                }
-                                                            }
-                                                            tracerouteThreadsIntList.add(0)
-                                                        }
-                                                        return@launch
-                                                    } else {
-                                                        delay(500.milliseconds)
-                                                        continue
-                                                    }
-                                                } else {
-                                                    testAPIText.value =
-                                                        apiError(submitPOWCall.code, submitPOWData)
-                                                    delay(500.milliseconds)
-                                                    continue
-                                                }
-                                            } catch (e: Exception) {
-                                                Log.e(
-                                                    "APIPowHandler",
-                                                    "", e
-                                                )
-                                                continue
-                                            }
-
-
-                                        } else {
-                                            delay(500.milliseconds)
-                                            continue
-                                        }
-
-                                    } else {
-                                        testAPIText.value = apiError(getPOWCall.code, getPOWData)
-                                        delay(500.milliseconds)
-                                        continue
-                                    }
-
-
-                                } catch (e: Exception) {
-                                    Log.e("APIPowHandler", "", e)
-                                    delay(200.milliseconds)
-                                    continue
-                                }
-                            }
-                        } else {
-                            maxTriesOfAPIDNS -= 1
-                            delay(timeMillis = 500)
-                        }
-                        maxTriesOfAPIDNS -= 1
-                        delay(timeMillis = 500)
-                    }
-
-
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.indices.forEach { index ->
-                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                tracerouteThreadsIntList[index] = 0
-                            }
-                        }
-                        tracerouteThreadsIntList.add(0)
+                        error.value = ""
+                        return JsonParser.parseString(text).asJsonObject
                     }
                 }
+                try {
+                    val data = send("request_challenge") ?: continue
+                    val challenge = data.getAsJsonObject("challenge")
+                    val number = challenge["challenge"].asString.toBigInteger()
+                    val answer = powHandler(number)
+                    if (answer.size != 2) continue
+                    val payload = mapOf(
+                        "challenge" to mapOf(
+                            "request_id" to challenge["request_id"].asString,
+                            "challenge" to number.toString()
+                        ),
+                        "answer" to answer.map { it.toString() },
+                        "request_time" to data["request_time"].asString
+                    )
+                    val token =
+                        send("submit_answer", Gson().toJson(payload))?.get("token")?.asString
+                    if (!token.isNullOrBlank()) return@withContext token
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("APIPowHandler", "Challenge request failed", e)
+                }
             }
+            delay(500.milliseconds)
+        }
+        null
+    }
 
+    // The listener never writes to a row. Late or unsolicited messages are ignored
+    // by the consumer until the current request receives a matching IP or times out.
+    private suspend fun queryV3(
+        http: OkHttpClient,
+        host: String,
+        token: String,
+        ips: List<IPAddress>,
+        onResult: (IPAddress, HopGeo?) -> Unit
+    ) {
+        val request = Request.Builder().url("wss://$host/v3/ipGeoWs")
+            .header("User-Agent", userAgent)
+            .header("Authorization", "Bearer $token").build()
+        // Keep the cursor across reconnects. Each socket gets its own reply queue.
+        var next = 0
+        repeat(5) { attempt ->
+            if (next == ips.size) return
+            if (attempt > 0) delay(1_000.milliseconds)
+            val replies = Channel<String>(Channel.BUFFERED)
+            val socket = http.newWebSocket(request, object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    replies.trySend(text)
+                }
 
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    replies.close()
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    replies.close()
+                }
+            })
+            try {
+                val first = next
+                while (next < ips.size) {
+                    val address = ips[next]
+                    val ip = address.toCanonicalString()
+                    if (!socket.send(ip)) break
+                    var disconnected = false
+                    val result =
+                        withTimeoutOrNull((if (next == first) 10_000L else 2_000L).milliseconds) {
+                            for (reply in replies) {
+                                val geo = HopGeo.forQuery(ip, reply)
+                                if (geo != null) return@withTimeoutOrNull geo
+                        }
+                            disconnected = true
+                            null
+                    }
+                    if (disconnected) break
+                    onResult(address, result)
+                    next++
+                }
+            } finally {
+                replies.cancel()
+                socket.cancel()
+            }
         }
     }
 
-
-    private suspend fun lookupV4Hops(
-        settings: ApiV4Settings,
+    private suspend fun submitMap(
+        http: OkHttpClient,
         host: String,
-        addresses: List<String>,
-        dns: Dns,
-        grid: List<List<List<MutableState<String>>>>,
-        recordHop: (Int, String, HopGeo) -> Unit,
-        context: Context
-    ) {
-        val resolved = settings.hasToken && withTimeoutOrNull(5_000.milliseconds) {
-            snapshotFlow { addresses.isNotEmpty() }.first { it }
-        } == true
-        var api = if (resolved) {
-            NextTraceApiV4(settings, host, OkHttpClient.Builder().dns(dns).build())
-        } else null
-        for ([index, row] in grid.withIndex()) {
-            val ip = row[0][1].value
-            if (ip.isBlank() || ip == "*") continue
-            val reserved = reservedIPFilter(ip)
-            val geo = if (reserved.isNotEmpty()) {
-                HopGeo(reserved = reserved)
-            } else {
-                try {
-                    api?.lookup(ip)
-                } catch (_: IOException) {
-                    // Stop further requests for this trace, including on 401 and 429.
-                    api = null
-                    null
-                }
+        hops: List<List<Map<String, Any?>>>
+    ): String? = withContext(Dispatchers.IO) {
+        val payload = mapOf("Hops" to hops, "TraceMapUrl" to "")
+        val json = GsonBuilder().serializeNulls().create().toJson(payload)
+        val request = Request.Builder().url("https://$host/tracemap/api")
+            .header("User-Agent", userAgent)
+            .post(json.toRequestBody("application/json".toMediaType())).build()
+        try {
+            http.newCall(request).execute().use { response ->
+                if (response.isSuccessful) validMapUrl(response.body.string()) else null
             }
-            if (geo != null) {
-                recordHop(index, ip, geo)
-            } else {
-                row[0][2].value = "*"
-                row[0][3].value = "*"
-                row[1][0].value = "*"
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    suspend fun trace(
+        target: String,
+        grid: List<List<List<MutableState<String>>>>,
+        count: String,
+        timeout: String,
+        dns: TraceDns,
+        apiHost: String,
+        apiAddress: String,
+        powHost: String,
+        powAddress: String,
+        apiV4: ApiV4Settings,
+        quota: MutableState<ApiQuota>,
+        language: String,
+        mapEnabled: Boolean,
+        apiError: MutableState<String>,
+        context: Context
+    ): String? = coroutineScope {
+        val destination = checkNotNull(literalIp(target))
+        var destinationIndex = grid.size
+        val mapHops = sortedMapOf<Int, List<Map<String, Any?>>>()
+        val pending = mutableMapOf<IPAddress, MutableList<Int>>()
+        var token: Deferred<String?>? = null
+
+        fun record(index: Int, geo: HopGeo?) {
+            val row = grid[index]
+            row[0][2].value = geo?.asLabel ?: "*"
+            row[0][3].value = geo?.whois ?: "*"
+            row[1][0].value = geo?.location(language) ?: "*"
+            if (geo != null && mapEnabled) {
+                mapHops[index] = listOf(geo.mapHop(row[0][1].value, index + 1))
             }
         }
-        if (api == null) {
-            withContext(Dispatchers.Main) {
+
+        // All writes to the grid and the per-trace IP index run on the caller's
+        // (main) dispatcher. Only the network and native calls run on IO.
+        fun publish(index: Int, ip: String) {
+            val row = grid[index]
+            row[0][0].value = (index + 1).toString()
+            val address = literalIp(ip)
+            row[0][1].value = if (address == null) "*" else ip
+            if (address == null) return
+
+            val local = reservedIPFilter(address)
+            if (local != null) {
+                record(index, HopGeo(reserved = local))
+            } else {
+                pending.getOrPut(address) { mutableListOf() }.add(index)
+                if (!apiV4.enabled && token == null) {
+                    token = async { apiToken(dns, powHost, powAddress, apiError) }
+                }
+            }
+            launch {
+                row[2][0].value = dns.reverse(ip)
+            }
+            launch {
+                row[2][1].value = withContext(Dispatchers.IO) {
+                    extractRttValues(nativePingHandler(ip, count, "", timeout))
+                }
+            }
+        }
+
+        grid.indices.map { index ->
+            launch {
+                val reply = withContext(Dispatchers.IO) {
+                    val output = nativePingHandler(target, count, (index + 1).toString(), timeout)
+                    if (destination.isIPv6) nativeGetHopIPv6(output) else nativeGetHopIPv4(output)
+                }
+                if (literalIp(reply) == destination) {
+                    destinationIndex = minOf(destinationIndex, index)
+                } else {
+                    publish(index, reply)
+                }
+            }
+        }.joinAll()
+        if (destinationIndex in grid.indices) publish(destinationIndex, target)
+
+        // One lookup per distinct address, even if the same router occurs at several TTLs.
+        val addresses = pending.keys.sortedBy { pending.getValue(it).min() }
+        val localCount = mapHops.size
+        fun complete(address: IPAddress, geo: HopGeo?) {
+            pending.remove(address)?.forEach { record(it, geo) }
+        }
+        if (addresses.isEmpty()) return@coroutineScope null
+        val http = client(dns.forHost(apiHost, apiAddress))
+        if (apiV4.enabled) {
+            val api = NextTraceApiV4(apiV4, apiHost, http)
+            var unavailable = !apiV4.hasToken
+            for (address in addresses) {
+                if (unavailable) break
+                try {
+                    val geo = withContext(Dispatchers.IO) {
+                        api.lookup(address.toCanonicalString()) { quota.value = it }
+                    }
+                    complete(address, geo)
+                } catch (_: IOException) {
+                    unavailable = true
+                }
+            }
+            if (unavailable) {
                 val message = ui.format(UiText.ApiV4Unavailable, ui[UiText.GetApiV4Token])
                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             }
-        }
-    }
-
-    @Composable
-    fun InsertHandler(
-        threadMutex: Mutex,
-        tracerouteThreadsIntList: MutableList<Int>,
-        insertion: MutableState<String>,
-        insertErrorText: MutableState<String>,
-        gridDataList: MutableList<MutableList<MutableList<MutableState<String>>>>,
-        scope: CoroutineScope,
-        tracerouteDNSServer: MutableState<String>,
-        count: MutableState<String>,
-        maxTTL: MutableIntState,
-        timeout: MutableState<String>,
-        multipleIps: MutableList<MutableState<String>>,
-        context: Context,
-        isDNSInProgress: MutableState<Boolean>, testAPIText: MutableState<String>,
-        currentDOHServer: MutableState<String>,
-        currentDNSMode: MutableState<String>,
-        isTraceMapEnabled: MutableState<Boolean>,
-        traceMapURL: MutableState<String>,
-        apiHostName: MutableState<String>,
-        preferredAPIIp: MutableState<String>,
-        traceMapThreadsMapList: MutableList<List<MutableMap<String, Any?>>>,
-        isSearchBarEnabled: MutableState<Boolean>,
-        isAPIFinished: MutableState<Boolean>,
-        apiToken: MutableState<String>,
-        apiV4: ApiV4Settings,
-        currentLanguage: MutableState<String>,
-        apiHostNamePOW: MutableState<String>,
-        apiDNSNamePOW: MutableState<String>,
-        preferredAPIIpPOW: MutableState<String>,
-        apiDNSListPOW: MutableList<String>,
-        apiDNSList: MutableList<String>,
-        apiDNSName: MutableState<String>,
-
-
-        ) {
-
-        val target = insertion.value
-        val inputType = identifyInput(target)
-        val hopCount = maxTTL.intValue
-        val lastHopCursor = remember(target, hopCount) { mutableIntStateOf(114514) }
-        val nativeStatus = remember(target, hopCount) {
-            List(hopCount) { mutableIntStateOf(0) }
-        }
-
-        if (inputType == IPV4_IDENTIFIER) {
-            for ([index, item] in gridDataList.withIndex()) {
-                LaunchedEffect(Unit) {
-                    scope.launch(Dispatchers.IO) {
-                        val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.add(uniqueID)
-                        }
-
-                        val traceroute4Result = nativePingHandler(
-                            ip = insertion.value, ttl = (index + 1).toString(),
-                            count = count.value, timeout = timeout.value
-                        )
-                        val traceroute4RegexResult = nativeGetHopIPv4(traceroute4Result)
-                        if (traceroute4RegexResult == insertion.value) {
-                            if (index < lastHopCursor.intValue) {
-                                lastHopCursor.intValue = index
-                            }
-                        } else {
-                            item[0][0].value = (index + 1).toString()
-                            if (traceroute4RegexResult != "") {
-                                item[0][1].value = traceroute4RegexResult
-                            } else {
-                                item[0][1].value = "*"
-                            }
-
-                        }
-                        nativeStatus[index].intValue = 1
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.indices.forEach { index ->
-                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                    tracerouteThreadsIntList[index] = 0
-                                }
-                            }
-                            tracerouteThreadsIntList.add(0)
-                        }
-
-                    }
-                }
-                //break
-            }
-
-
-        } else if (inputType == IPV6_IDENTIFIER) {
-            for ([index, item] in gridDataList.withIndex()) {
-                LaunchedEffect(Unit) {
-                    scope.launch(Dispatchers.IO) {
-                        val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.add(uniqueID)
-                        }
-                        val traceroute6Result = nativePingHandler(
-                            ip = insertion.value, ttl = (index + 1).toString(),
-                            count = count.value, timeout = timeout.value
-                        )
-                        val traceroute6RegexResult = nativeGetHopIPv6(traceroute6Result)
-                        if (traceroute6RegexResult == insertion.value) {
-                            if (index < lastHopCursor.intValue) {
-                                lastHopCursor.intValue = index
-                            }
-                        } else {
-                            item[0][0].value = (index + 1).toString()
-                            if (traceroute6RegexResult != "") {
-                                item[0][1].value = traceroute6RegexResult
-                            } else {
-                                item[0][1].value = "*"
-                            }
-
-                        }
-                        nativeStatus[index].intValue = 1
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.indices.forEach { index ->
-                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                    tracerouteThreadsIntList[index] = 0
-                                }
-                            }
-                            tracerouteThreadsIntList.add(0)
-                        }
-
-                    }
-                }
-                //break
-            }
-
-
-        } else if (inputType == HOSTNAME_IDENTIFIER) {
-            isDNSInProgress.value = true
-            val dnsThreadsList = mutableListOf(0)
-            ResolveHandler(
-                threadMutex = threadMutex, tracerouteThreadsIntList = dnsThreadsList,
-                scope = scope,
-                name = insertion.value, tracerouteDNSServer = tracerouteDNSServer,
-                multipleIpsState = multipleIps, multipleIpStateMode = true,
-                currentDNSMode = currentDNSMode,
-                currentDOHServer = currentDOHServer, //testAPIText = testAPIText
-            )
-            LaunchedEffect(Unit) {
-                scope.launch(Dispatchers.IO) {
-                    val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.add(uniqueID)
-                    }
-                    var maxTriesDNS = 20
-                    while (maxTriesDNS >= 0) {
-                        //testAPIText.value=maxTriesDNS.toString()
-                        threadMutex.withLock {
-                            if (dnsThreadsList.all { it == 0 }) {
-                                isDNSInProgress.value = false
-                            }
-                        }
-                        if (!isDNSInProgress.value) {
-                            break
-                        }
-                        delay(timeMillis = 500)
-                        maxTriesDNS -= 1
-                    }
-                    isDNSInProgress.value = false
-                    if (multipleIps.isEmpty()) {
-
-                        insertErrorText.value = ui[UiText.NoDnsResponse]
-                        isSearchBarEnabled.value = true
-                    }
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.indices.forEach { index ->
-                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                tracerouteThreadsIntList[index] = 0
-                            }
-                        }
-                        tracerouteThreadsIntList.add(0)
-                    }
-                }
-            }
         } else {
-            Toast.makeText(context, ui[UiText.InvalidInput], Toast.LENGTH_LONG).show()
+            token?.await()?.let { queryV3(http, apiHost, it, addresses, ::complete) }
         }
+        pending.keys.toList().forEach { complete(it, null) }
 
-        if (inputType == IPV4_IDENTIFIER || inputType == IPV6_IDENTIFIER) {
-            fun recordHop(index: Int, ip: String, geo: HopGeo) {
-                val row = gridDataList[index]
-                row[0][2].value = geo.asLabel
-                row[0][3].value = geo.whois
-                row[1][0].value = geo.location(currentLanguage.value)
-                traceMapThreadsMapList.add(listOf(geo.mapHop(ip, index + 1)))
-            }
-
-            val v4Addresses = remember { mutableStateListOf<String>() }
-            if (apiV4.enabled && apiV4.hasToken) {
-                // Resolve the configured API address while the native probes are running.
-                ResolveHandler(
-                    threadMutex = Mutex(), tracerouteThreadsIntList = mutableListOf(),
-                    scope = scope, name = apiDNSName.value,
-                    tracerouteDNSServer = tracerouteDNSServer,
-                    multipleIps = v4Addresses, multipleIpStateMode = false,
-                    currentDNSMode = currentDNSMode, currentDOHServer = currentDOHServer
-                )
-            }
-            val redirectDns = Dns { host ->
-                resolveRedirectHost(
-                    host,
-                    scope,
-                    tracerouteDNSServer,
-                    currentDNSMode,
-                    currentDOHServer
-                )
-            }
-            val apiDns = redirectDns.forApiHost(apiHostName.value) {
-                if (apiV4.enabled) v4Addresses.toList() else listOf(preferredAPIIp.value)
-            }
-
-            LaunchedEffect(Unit) {
-                scope.launch(Dispatchers.IO) {
-                    val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.add(uniqueID)
-                    }
-                    var nativeV4HaveZero = true
-                    while (nativeV4HaveZero) {
-                        delay(timeMillis = 500)
-                        nativeV4HaveZero = false
-                        for (i in nativeStatus) {
-                            if (i.intValue == 0) {
-                                nativeV4HaveZero = true
-                            }
-                        }
-                        delay(timeMillis = 500)
-                    }
-                    if (lastHopCursor.intValue != 114514) {
-                        gridDataList[lastHopCursor.intValue][0][1].value = insertion.value
-                        gridDataList[lastHopCursor.intValue][0][0].value =
-                            (lastHopCursor.intValue + 1).toString()
-                    }
-                    try {
-                        if (apiV4.enabled) {
-                            lookupV4Hops(
-                                apiV4, apiHostName.value, v4Addresses, apiDns,
-                                gridDataList, ::recordHop, context
-                            )
-                        }
-                    } finally {
-                        if (apiV4.enabled) isAPIFinished.value = true
-                        threadMutex.withLock {
-                            val index = tracerouteThreadsIntList.indexOf(uniqueID)
-                            if (index >= 0) tracerouteThreadsIntList[index] = 0
-                        }
-                    }
-
-                }
-            }
-
-            if (!apiV4.enabled) {
-                APIPOWHandler(
-                    scope = scope, threadMutex = threadMutex,
-                    redirectDns = redirectDns,
-                    tracerouteThreadsIntList = tracerouteThreadsIntList,
-                    tracerouteDNSServer = tracerouteDNSServer,
-                    preferredAPIIpPOW = preferredAPIIpPOW, testAPIText = testAPIText,
-                    apiHostNamePOW = apiHostNamePOW,
-                    apiDNSNamePOW = apiDNSNamePOW,
-                    apiDNSListPOW = apiDNSListPOW,
-                    apiToken = apiToken,
-                    currentDOHServer = currentDOHServer,
-                    currentDNSMode = currentDNSMode
-                )
-                APIDNSHandler(
-                    scope = scope, threadMutex = threadMutex,
-                    redirectDns = redirectDns,
-                    tracerouteThreadsIntList = tracerouteThreadsIntList,
-                    tracerouteDNSServer = tracerouteDNSServer,
-                    preferredAPIIp = preferredAPIIp,
-                    apiHostName = apiHostName,
-                    apiDNSName = apiDNSName,
-                    apiDNSList = apiDNSList,
-                    apiToken = apiToken,
-                    currentDNSMode = currentDNSMode,
-                    currentDOHServer = currentDOHServer
-                )
-                MainWSHandler(
-                    threadMutex = threadMutex,
-                    apiDns = apiDns,
-                    tracerouteThreadsIntList = tracerouteThreadsIntList,
-                    scope = scope,
-                    apiHostName = apiHostName,
-                    preferredAPIIp = preferredAPIIp,
-                    apiToken = apiToken,
-                    gridDataList = gridDataList,
-                    recordHop = ::recordHop,
-                    isAPIFinished = isAPIFinished,
-                    insertion = insertion,
-                )
-            }
-
-            //tracemap handler
-            if (isTraceMapEnabled.value) {
-                LaunchedEffect(Unit) {
-                    scope.launch(Dispatchers.IO) {
-                        val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                        threadMutex.withLock { tracerouteThreadsIntList.add(uniqueID) }
-
-
-                        while (true) {
-                            delay(timeMillis = 500)
-                            if (isAPIFinished.value) {
-                                break
-                            }
-                        }
-                        //ggbang
-                        //testAPIText.value=traceMapThreadsMapList.size.toString()
-                        if (traceMapThreadsMapList.isEmpty() || (apiV4.enabled && v4Addresses.isEmpty())) {
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-                        }
-                        val tempList = mutableListOf<List<MutableMap<String, Any?>>>()
-                        for (i in traceMapThreadsMapList) {
-                            var isDuplicate = false
-                            for (j in tempList) {
-                                if (i[0]["Address"] == j[0]["Address"]) {
-                                    isDuplicate = true
-                                }
-                            }
-                            if (!isDuplicate) {
-                                tempList.add(i)
-                            }
-                        }
-                        tempList.sortBy { it[0]["TTL"] as? Int ?: 0 }
-                        try {
-                            val client = OkHttpClient.Builder()
-                                .connectTimeout(5, TimeUnit.SECONDS)
-                                .readTimeout(5, TimeUnit.SECONDS)
-                                .writeTimeout(5, TimeUnit.SECONDS)
-                                .dns(apiDns)
-                                .build()
-                            val submitTraceMapList = mapOf(
-                                "Hops" to tempList,
-                                "TraceMapUrl" to ""
-                            )
-                            val submitTraceMapJson =
-                                GsonBuilder().serializeNulls().create().toJson(submitTraceMapList)
-                            //testAPIText.value=submitTraceMapJson
-                            val submitTraceMapType = "application/json".toMediaType()
-                            val submitTraceMapBody =
-                                submitTraceMapJson.toRequestBody(submitTraceMapType)
-                            val submitTraceMapHeaders = mapOf(
-                                "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
-                                "Content-Length" to submitTraceMapBody.contentLength().toString(),
-                                "Content-Type" to "application/json"
-                            )
-                            val submitTraceMapURL = "https://" + apiHostName.value + "/tracemap/api"
-                            val submitTraceMapRequest = Request.Builder()
-                                .url(submitTraceMapURL).post(submitTraceMapBody)
-                            submitTraceMapHeaders.forEach { (key, value) ->
-                                submitTraceMapRequest.addHeader(key, value)
-                            }
-                            val submitBuilder = submitTraceMapRequest.build()
-                            val submitTraceMapCall = client.newCall(submitBuilder).execute()
-                            val receiveTraceMapData = submitTraceMapCall.body.string()
-                            //testAPIText.value= submitTraceMapCall.code.toString()
-                            if (submitTraceMapCall.isSuccessful) {
-                                if (receiveTraceMapData != "") {
-                                    traceMapURL.value = receiveTraceMapData
-                                    //testAPIText.value=traceMapURL.value
-                                }
-                            }
-                            submitTraceMapCall.close()
-                        } catch (e: Exception) {
-                            Log.e("InsertHandler", "", e)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-                        }
-
-
-                        threadMutex.withLock {
-                            tracerouteThreadsIntList.indices.forEach { index ->
-                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                    tracerouteThreadsIntList[index] = 0
-                                }
-                            }
-                            tracerouteThreadsIntList.add(0)
-                        }
-
-                    }
-                }
-
-            }
-
-
+        if (!mapEnabled || mapHops.size == localCount) {
+            return@coroutineScope null
         }
-
+        val hops = mapHops.values.distinctBy { it.first()["Address"] }
+        submitMap(http, apiHost, hops)
     }
-
-    // Use the same resolver as a trace target, with a separate client for DoH.
-    private fun resolveRedirectHost(
-        host: String,
-        scope: CoroutineScope,
-        tracerouteDNSServer: MutableState<String>,
-        currentDNSMode: MutableState<String>,
-        currentDOHServer: MutableState<String>
-    ): List<InetAddress> {
-        val addresses = CopyOnWriteArrayList<String>()
-        val jobs = startDnsQueries(
-            threadMutex = Mutex(),
-            tracerouteThreadsIntList = mutableListOf(),
-            scope = scope,
-            name = host,
-            tracerouteDNSServer = tracerouteDNSServer,
-            multipleIpsState = mutableListOf(),
-            multipleIps = addresses,
-            multipleIpStateMode = false,
-            currentDOHServer = currentDOHServer,
-            currentDNSMode = currentDNSMode
-        )
-        // OkHttp's DNS callback is synchronous. Keep the wait within the v4 call timeout.
-        val completed = CountDownLatch(jobs.size)
-        jobs.forEach { job -> job.invokeOnCompletion { completed.countDown() } }
-        try {
-            completed.await(3, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw UnknownHostException(host)
-        } finally {
-            jobs.forEach { it.cancel() }
-        }
-        return addresses.distinct().map { Address.getByAddress(it) }
-    }
-
-    @Composable
-    fun ResolveHandler(
-        threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>,
-        scope: CoroutineScope,
-        name: String, tracerouteDNSServer: MutableState<String>,
-        multipleIpsState: MutableList<MutableState<String>> = mutableListOf(),
-        multipleIps: MutableList<String> = mutableListOf(),
-        multipleIpStateMode: Boolean, currentDOHServer: MutableState<String>,
-        currentDNSMode: MutableState<String>, //testAPIText: MutableState<String> = mutableStateOf("")
-    ) {
-        //in case input ip as the server name
-        val nameType = identifyInput(name)
-        if (nameType == IPV4_IDENTIFIER || nameType == IPV6_IDENTIFIER) {
-            if (multipleIpStateMode) {
-                if (multipleIpsState.none { it.value == name }) {
-                    multipleIpsState.add(remember { mutableStateOf(name) })
-                }
-            } else {
-                if (multipleIps.none { it == name }) {
-                    multipleIps.add(name)
-                }
-            }
-            return
-        }
-
-        LaunchedEffect(Unit) {
-            startDnsQueries(
-                threadMutex, tracerouteThreadsIntList, scope, name, tracerouteDNSServer,
-                multipleIpsState, multipleIps, multipleIpStateMode, currentDOHServer, currentDNSMode
-            )
-        }
-    }
-
-    private fun startDnsQueries(
-        threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>,
-        scope: CoroutineScope, name: String, tracerouteDNSServer: MutableState<String>,
-        multipleIpsState: MutableList<MutableState<String>>, multipleIps: MutableList<String>,
-        multipleIpStateMode: Boolean, currentDOHServer: MutableState<String>,
-        currentDNSMode: MutableState<String>
-    ): List<Job> {
-        // Keep answers scoped to this lookup so changing servers cannot reuse the old cache.
-        val cache by lazy { Cache() }
-        fun configuredLookup(target: org.xbill.DNS.Name, type: Int) = Lookup(target, type).apply {
-            setCache(cache)
-            setResolver(SimpleResolver(tracerouteDNSServer.value).apply {
-                tcp = currentDNSMode.value == "tcp"
-            })
-        }
-
-        val absoluteName by lazy { org.xbill.DNS.Name.fromString(name, org.xbill.DNS.Name.root) }
-        return listOf(
-            scope.launch(Dispatchers.IO) {
-                val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.add(uniqueID)
-                }
-                if (currentDNSMode.value == "doh") {
-                    var isADOHRequestSuccessful = false
-                    var maxADOHTries = 3
-                    while (maxADOHTries >= 0) {
-                        try {
-                            val dohNameA = org.xbill.DNS.Name.fromString("$name.")
-                            val dohRecordA =
-                                org.xbill.DNS.Record.newRecord(dohNameA, Type.A, DClass.IN)
-                            val dohMessageA = org.xbill.DNS.Message.newQuery(dohRecordA)
-                            val dohBase64DataA = Base64.encodeToString(
-                                dohMessageA.toWire(),
-                                Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                            )
-                            val dohClientA = OkHttpClient.Builder().build()
-                            val submitDOHRequestA = Request.Builder()
-                                .url(currentDOHServer.value + "?dns=" + dohBase64DataA)
-                                .addHeader("Accept", "application/dns-message")
-                                .get()
-                                .build()
-                            val dohRequestA = dohClientA.newCall(submitDOHRequestA).execute()
-                            //testAPIText.value=dohResponseA.code.toString()
-                            if (dohRequestA.isSuccessful) {
-                                val dohResponseBodyA = dohRequestA.body.bytes()
-                                val dohResponseA = org.xbill.DNS.Message(dohResponseBodyA)
-                                    .getSection(org.xbill.DNS.Section.ANSWER)
-                                for (r in dohResponseA) {
-                                    if (r is ARecord) {
-                                        val aRecordOne = r.address.hostAddress
-                                        if (aRecordOne != null) {
-                                            isADOHRequestSuccessful = true
-                                            if (multipleIpStateMode) {
-                                                if (multipleIpsState.none { it.value == aRecordOne }) {
-                                                    multipleIpsState.add(
-                                                        mutableStateOf(
-                                                            aRecordOne
-                                                        )
-                                                    )
-                                                }
-                                            } else {
-                                                if (multipleIps.none { it == aRecordOne }) {
-                                                    multipleIps.add(aRecordOne)
-                                                }
-                                            }
-
-                                        }
-                                    }
-                                }
-                                dohRequestA.close()
-
-
-                            }
-
-
-                        } catch (e: Exception) {
-                            Log.e("ResolveHandler", "", e)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-
-                        }
-                        if (isADOHRequestSuccessful) {
-                            break
-                        }
-                        delay(timeMillis = 100)
-                        maxADOHTries -= 1
-
-                    }
-                } else {
-                    var maxTriesA = 3
-                    var isARequestSuccessful = false
-                    while (maxTriesA >= 0) {
-                        try {
-                            val aRecords = configuredLookup(absoluteName, Type.A).run()
-
-                            if (aRecords != null && aRecords.isNotEmpty()) {
-                                for (r in aRecords) {
-                                    if (r is ARecord) {
-                                        val aRecordOne = r.address.hostAddress
-                                        if (aRecordOne != null) {
-                                            isARequestSuccessful = true
-                                            if (multipleIpStateMode) {
-                                                if (multipleIpsState.none { it.value == aRecordOne }) {
-                                                    multipleIpsState.add(mutableStateOf(aRecordOne))
-                                                }
-                                            } else {
-                                                if (multipleIps.none { it == aRecordOne }) {
-                                                    multipleIps.add(aRecordOne)
-                                                }
-                                            }
-
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.e("ResolveHandler", "", e)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-                        }
-                        if (isARequestSuccessful) {
-                            break
-                        }
-                        maxTriesA -= 1
-                        delay(timeMillis = 100)
-                    }
-                }
-
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.indices.forEach { index ->
-                        if (tracerouteThreadsIntList[index] == uniqueID) {
-                            tracerouteThreadsIntList[index] = 0
-                        }
-                    }
-                    tracerouteThreadsIntList.add(0)
-                }
-            },
-            scope.launch(Dispatchers.IO) {
-                val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.add(uniqueID)
-                }
-                if (currentDNSMode.value == "doh") {
-                    var isDOHRequestAAAASuccessful = false
-                    var maxAAAADOHTries = 3
-                    while (maxAAAADOHTries >= 0) {
-                        try {
-                            val dohNameAAAA = org.xbill.DNS.Name.fromString("$name.")
-                            val dohRecordAAAA =
-                                org.xbill.DNS.Record.newRecord(dohNameAAAA, Type.AAAA, DClass.IN)
-                            val dohMessageAAAA = org.xbill.DNS.Message.newQuery(dohRecordAAAA)
-                            val dohBase64DataAAAA = Base64.encodeToString(
-                                dohMessageAAAA.toWire(),
-                                Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                            )
-                            val dohClientAAAA = OkHttpClient.Builder().build()
-                            val submitDOHRequestAAAA = Request.Builder()
-                                .url(currentDOHServer.value + "?dns=" + dohBase64DataAAAA)
-                                .addHeader("Accept", "application/dns-message")
-                                .get()
-                                .build()
-                            val dohRequestAAAA =
-                                dohClientAAAA.newCall(submitDOHRequestAAAA).execute()
-                            //testAPIText.value=dohResponseAAAA.code.toString()
-                            if (dohRequestAAAA.isSuccessful) {
-                                val dohResponseBodyAAAA = dohRequestAAAA.body.bytes()
-                                val dohResponseAAAA = org.xbill.DNS.Message(dohResponseBodyAAAA)
-                                    .getSection(org.xbill.DNS.Section.ANSWER)
-                                for (r in dohResponseAAAA) {
-                                    if (r is AAAARecord) {
-                                        val aaaaRecordOne = r.address.hostAddress
-                                        if (aaaaRecordOne != null) {
-                                            isDOHRequestAAAASuccessful = true
-                                            if (multipleIpStateMode) {
-                                                if (multipleIpsState.none { it.value == aaaaRecordOne }) {
-                                                    multipleIpsState.add(
-                                                        mutableStateOf(
-                                                            aaaaRecordOne
-                                                        )
-                                                    )
-                                                }
-                                            } else {
-                                                if (multipleIps.none { it == aaaaRecordOne }) {
-                                                    multipleIps.add(aaaaRecordOne)
-                                                }
-                                            }
-
-                                        }
-                                    }
-                                }
-                                dohRequestAAAA.close()
-
-
-                            }
-
-
-                        } catch (e: Exception) {
-                            Log.e("ResolveHandler", "", e)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-
-                        }
-                        if (isDOHRequestAAAASuccessful) {
-                            break
-                        }
-                        delay(timeMillis = 100)
-                        maxAAAADOHTries -= 1
-
-                    }
-                } else {
-                    var maxRetriesAAAA = 3
-                    var isAAAARequestSuccessful = false
-                    while (maxRetriesAAAA >= 0) {
-                        try {
-                            val aAAARecords = configuredLookup(absoluteName, Type.AAAA).run()
-                            if (aAAARecords != null && aAAARecords.isNotEmpty()) {
-                                for (r in aAAARecords) {
-                                    if (r is AAAARecord) {
-                                        val aaaaRecordOne = r.address.hostAddress
-                                        if (aaaaRecordOne != null) {
-                                            isAAAARequestSuccessful = true
-                                            if (multipleIpStateMode) {
-                                                if (multipleIpsState.none { it.value == aaaaRecordOne }) {
-                                                    multipleIpsState.add(
-                                                        mutableStateOf(
-                                                            aaaaRecordOne
-                                                        )
-                                                    )
-                                                }
-                                            } else {
-                                                if (multipleIps.none { it == aaaaRecordOne }) {
-                                                    multipleIps.add(aaaaRecordOne)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.e("ResolveHandler", "", e)
-
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                                return@launch
-                            }
-
-                        }
-                        if (isAAAARequestSuccessful) {
-                            break
-                        }
-                        maxRetriesAAAA -= 1
-                        delay(timeMillis = 100)
-                    }
-                }
-
-
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.indices.forEach { index ->
-                        if (tracerouteThreadsIntList[index] == uniqueID) {
-                            tracerouteThreadsIntList[index] = 0
-                        }
-                    }
-                    tracerouteThreadsIntList.add(0)
-                }
-            },
-            scope.launch(Dispatchers.IO) {
-                val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.add(uniqueID)
-                }
-                if (currentDNSMode.value == "doh") {
-                    var isCNAMEDOHRequestSuccessful = false
-                    var maxCNAMEDOHTries = 3
-                    while (maxCNAMEDOHTries >= 0) {
-                        try {
-                            val dohNameCNAME = org.xbill.DNS.Name.fromString("$name.")
-                            val dohRecordCNAME =
-                                org.xbill.DNS.Record.newRecord(dohNameCNAME, Type.CNAME, DClass.IN)
-                            val dohMessageCNAME = org.xbill.DNS.Message.newQuery(dohRecordCNAME)
-                            val dohBase64DataCNAME = Base64.encodeToString(
-                                dohMessageCNAME.toWire(),
-                                Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                            )
-                            val dohClientCNAME = OkHttpClient.Builder().build()
-                            val submitDOHRequestCNAME = Request.Builder()
-                                .url(currentDOHServer.value + "?dns=" + dohBase64DataCNAME)
-                                .addHeader("Accept", "application/dns-message")
-                                .get()
-                                .build()
-                            val dohRequestCNAME =
-                                dohClientCNAME.newCall(submitDOHRequestCNAME).execute()
-                            //testAPIText.value=dohResponseCNAME.code.toString()
-                            if (dohRequestCNAME.isSuccessful) {
-                                val dohResponseBodyCNAME = dohRequestCNAME.body.bytes()
-                                val dohResponseCNAME =
-                                    org.xbill.DNS.Message(dohResponseBodyCNAME)
-                                        .getSection(org.xbill.DNS.Section.ANSWER)
-                                for (r in dohResponseCNAME) {
-                                    if (r is CNAMERecord) {
-                                        val cnameRecordOne = r.target
-                                        if (cnameRecordOne != null) {
-                                            try {
-                                                val dohNameCNAMEA =
-                                                    org.xbill.DNS.Name.fromString("$cnameRecordOne")
-                                                val dohRecordCNAMEA =
-                                                    org.xbill.DNS.Record.newRecord(
-                                                        dohNameCNAMEA,
-                                                        Type.A,
-                                                        DClass.IN
-                                                    )
-                                                val dohMessageCNAMEA =
-                                                    org.xbill.DNS.Message.newQuery(
-                                                        dohRecordCNAMEA
-                                                    )
-                                                val dohBase64DataCNAMEA = Base64.encodeToString(
-                                                    dohMessageCNAMEA.toWire(),
-                                                    Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                                                )
-                                                val dohClientCNAMEA =
-                                                    OkHttpClient.Builder().build()
-                                                val submitDOHRequestCNAMEA = Request.Builder()
-                                                    .url(currentDOHServer.value + "?dns=" + dohBase64DataCNAMEA)
-                                                    .addHeader(
-                                                        "Accept",
-                                                        "application/dns-message"
-                                                    )
-                                                    .get()
-                                                    .build()
-                                                val dohRequestCNAMEA = dohClientCNAMEA.newCall(
-                                                    submitDOHRequestCNAMEA
-                                                ).execute()
-                                                if (dohRequestCNAMEA.isSuccessful) {
-                                                    val dohResponseBodyCNAMEA =
-                                                        dohRequestCNAMEA.body.bytes()
-                                                    val dohResponseCNAMEA =
-                                                        org.xbill.DNS.Message(
-                                                            dohResponseBodyCNAMEA
-                                                        )
-                                                            .getSection(org.xbill.DNS.Section.ANSWER)
-                                                    for (s in dohResponseCNAMEA) {
-                                                        if (s is ARecord) {
-                                                            val dohCNAMEAOne =
-                                                                s.address.hostAddress
-                                                            if (dohCNAMEAOne != null) {
-                                                                isCNAMEDOHRequestSuccessful =
-                                                                    true
-                                                                if (multipleIpStateMode) {
-                                                                    if (multipleIpsState.none { it.value == dohCNAMEAOne }) {
-                                                                        multipleIpsState.add(
-                                                                            mutableStateOf(
-                                                                                dohCNAMEAOne
-                                                                            )
-                                                                        )
-                                                                    }
-                                                                } else {
-                                                                    if (multipleIps.none { it == dohCNAMEAOne }) {
-                                                                        multipleIps.add(
-                                                                            dohCNAMEAOne
-                                                                        )
-                                                                    }
-                                                                }
-                                                            }
-
-                                                        }
-                                                    }
-                                                    dohRequestCNAMEA.close()
-
-                                                }
-                                            } catch (e: Exception) {
-                                                Log.e(
-                                                    "ResolveHandlerDOHCNAMEA",
-                                                    "", e
-                                                )
-                                            }
-                                            try {
-                                                val dohNameCNAMEAAAA =
-                                                    org.xbill.DNS.Name.fromString("$cnameRecordOne")
-                                                val dohRecordCNAMEAAAA =
-                                                    org.xbill.DNS.Record.newRecord(
-                                                        dohNameCNAMEAAAA,
-                                                        Type.AAAA,
-                                                        DClass.IN
-                                                    )
-                                                val dohMessageCNAMEAAAA =
-                                                    org.xbill.DNS.Message.newQuery(
-                                                        dohRecordCNAMEAAAA
-                                                    )
-                                                val dohBase64DataCNAMEAAAA =
-                                                    Base64.encodeToString(
-                                                        dohMessageCNAMEAAAA.toWire(),
-                                                        Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                                                    )
-                                                val dohClientCNAMEAAAA =
-                                                    OkHttpClient.Builder().build()
-                                                val submitDOHRequestCNAMEAAAA =
-                                                    Request.Builder()
-                                                        .url(currentDOHServer.value + "?dns=" + dohBase64DataCNAMEAAAA)
-                                                        .addHeader(
-                                                            "Accept",
-                                                            "application/dns-message"
-                                                        )
-                                                        .get()
-                                                        .build()
-                                                val dohRequestCNAMEAAAA =
-                                                    dohClientCNAMEAAAA.newCall(
-                                                        submitDOHRequestCNAMEAAAA
-                                                    ).execute()
-                                                if (dohRequestCNAMEAAAA.isSuccessful) {
-                                                    val dohResponseBodyCNAMEAAAA =
-                                                        dohRequestCNAMEAAAA.body.bytes()
-                                                    val dohResponseCNAMEAAAA =
-                                                        org.xbill.DNS.Message(
-                                                            dohResponseBodyCNAMEAAAA
-                                                        )
-                                                            .getSection(org.xbill.DNS.Section.ANSWER)
-                                                    for (t in dohResponseCNAMEAAAA) {
-                                                        if (t is AAAARecord) {
-                                                            val dohCNAMEAAAAOne =
-                                                                t.address.hostAddress
-                                                            if (dohCNAMEAAAAOne != null) {
-                                                                isCNAMEDOHRequestSuccessful =
-                                                                    true
-                                                                if (multipleIpStateMode) {
-                                                                    if (multipleIpsState.none { it.value == dohCNAMEAAAAOne }) {
-                                                                        multipleIpsState.add(
-                                                                            mutableStateOf(
-                                                                                dohCNAMEAAAAOne
-                                                                            )
-                                                                        )
-                                                                    }
-                                                                } else {
-                                                                    if (multipleIps.none { it == dohCNAMEAAAAOne }) {
-                                                                        multipleIps.add(
-                                                                            dohCNAMEAAAAOne
-                                                                        )
-                                                                    }
-                                                                }
-                                                            }
-
-                                                        }
-                                                    }
-                                                    dohRequestCNAMEAAAA.close()
-
-                                                }
-                                            } catch (e: Exception) {
-                                                Log.e(
-                                                    "RHandlerDOHCNAMEAAAA",
-                                                    "", e
-                                                )
-                                            }
-
-
-                                        }
-                                    }
-                                }
-                                dohRequestCNAME.close()
-
-
-                            }
-
-
-                        } catch (e: Exception) {
-                            Log.e("ResolveHandler", "", e)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-
-                        }
-                        if (isCNAMEDOHRequestSuccessful) {
-                            break
-                        }
-                        delay(timeMillis = 100)
-                        maxCNAMEDOHTries -= 1
-
-                    }
-
-                } else {
-                    var maxCNAMERetries = 3
-                    var isCNAMERequestSuccessful = false
-                    while (maxCNAMERetries >= 0) {
-                        try {
-                            val cNAMERecords = configuredLookup(absoluteName, Type.CNAME).run()
-                            if (cNAMERecords != null && cNAMERecords.isNotEmpty()) {
-                                for (r in cNAMERecords) {
-                                    if (r is CNAMERecord) {
-                                        val cNAMERecordOne = r.target
-                                        if (cNAMERecordOne != null) {
-                                            try {
-                                                val aRecordsCNAME =
-                                                    configuredLookup(cNAMERecordOne, Type.A).run()
-                                                if (aRecordsCNAME != null && aRecordsCNAME.isNotEmpty()) {
-                                                    for (s in aRecordsCNAME) {
-                                                        if (s is ARecord) {
-                                                            val aRecordOneCNAME =
-                                                                s.address.hostAddress
-                                                            if (aRecordOneCNAME != null) {
-                                                                isCNAMERequestSuccessful = true
-                                                                if (multipleIpStateMode) {
-                                                                    if (multipleIpsState.none { it.value == aRecordOneCNAME }) {
-                                                                        multipleIpsState.add(
-                                                                            mutableStateOf(
-                                                                                aRecordOneCNAME
-                                                                            )
-                                                                        )
-                                                                    }
-                                                                } else {
-                                                                    if (multipleIps.none { it == aRecordOneCNAME }) {
-                                                                        multipleIps.add(
-                                                                            aRecordOneCNAME
-                                                                        )
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            } catch (e: Exception) {
-                                                Log.e(
-                                                    "RHandlerCNAMEA",
-                                                    "", e
-                                                )
-                                            }
-                                            try {
-                                                val aAAARecordsCNAME =
-                                                    configuredLookup(
-                                                        cNAMERecordOne,
-                                                        Type.AAAA
-                                                    ).run()
-                                                if (aAAARecordsCNAME != null && aAAARecordsCNAME.isNotEmpty()) {
-                                                    for (t in aAAARecordsCNAME) {
-                                                        if (t is AAAARecord) {
-                                                            val aaaaRecordOneCNAME =
-                                                                t.address.hostAddress
-                                                            if (aaaaRecordOneCNAME != null) {
-                                                                isCNAMERequestSuccessful = true
-                                                                if (multipleIpStateMode) {
-                                                                    if (multipleIpsState.none { it.value == aaaaRecordOneCNAME }) {
-                                                                        multipleIpsState.add(
-                                                                            mutableStateOf(
-                                                                                aaaaRecordOneCNAME
-                                                                            )
-                                                                        )
-                                                                    }
-                                                                } else {
-                                                                    if (multipleIps.none { it == aaaaRecordOneCNAME }) {
-                                                                        multipleIps.add(
-                                                                            aaaaRecordOneCNAME
-                                                                        )
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                            } catch (e: Exception) {
-                                                Log.e(
-                                                    "RHandlerCNAMEAAAA",
-                                                    "", e
-                                                )
-                                            }
-
-                                        }
-                                    }
-                                }
-                            }
-
-
-                        } catch (e: Exception) {
-                            Log.e("ResolveHandler", "", e)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-                            return@launch
-                        }
-                        if (isCNAMERequestSuccessful) {
-                            break
-                        }
-                        maxCNAMERetries -= 1
-                        delay(timeMillis = 100)
-
-
-                    }
-                }
-
-
-                threadMutex.withLock {
-                    tracerouteThreadsIntList.indices.forEach { index ->
-                        if (tracerouteThreadsIntList[index] == uniqueID) {
-                            tracerouteThreadsIntList[index] = 0
-                        }
-                    }
-                    tracerouteThreadsIntList.add(0)
-                }
-            }
-        )
-    }
-
-
-    @Composable
-    fun EachHopHandler(
-        threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>,
-        singleHopCursor: MutableList<MutableState<String>>,
-        gridDataList: MutableList<MutableList<MutableList<MutableState<String>>>>,
-        scope: CoroutineScope, tracerouteDNSServer: MutableState<String>,
-        count: MutableState<String>, timeout: MutableState<String>,
-        currentDOHServer: MutableState<String>,
-        currentDNSMode: MutableState<String>
-
-
-    ) {
-        for ([index, item] in gridDataList.withIndex()) {
-            if ((identifyInput(item[0][1].value) == "IPv4" || identifyInput(item[0][1].value) == "IPv6") && item[0][1].value != singleHopCursor[index].value) {
-                //prevent duplicate recompose
-                singleHopCursor[index].value = item[0][1].value
-                if (identifyInput(item[0][1].value) == "IPv4") {
-                    LaunchedEffect(Unit) {
-                        scope.launch(Dispatchers.IO) {
-                            val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.add(uniqueID)
-                            }
-                            //ping each hop
-                            //Can't set ttl here: ping can't set unicast time-to-live invalid argument
-                            val ping4Result = nativePingHandler(
-                                ip = item[0][1].value, ttl = "",
-                                count = count.value, timeout = timeout.value
-                            )
-                            val ping4RegexResult = extractRttValues(ping4Result)
-                            if (ping4RegexResult != "") {
-                                item[2][1].value = ping4RegexResult
-                            } else {
-                                item[2][1].value = "*"
-                            }
-
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-
-                        }
-                    }
-                    //RDNS
-                    LaunchedEffect(Unit) {
-                        scope.launch(Dispatchers.IO) {
-                            val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.add(uniqueID)
-                            }
-                            var noResult = true
-                            if (currentDNSMode.value == "doh") {
-                                var isPTR4DOHRequestSuccessful = false
-                                var maxPTR4DOHTries = 3
-                                while (maxPTR4DOHTries >= 0) {
-                                    try {
-                                        val rDNSOriginalIp4DoH =
-                                            InetAddress.getByName(item[0][1].value)
-                                        val rDNSOriginalIp4Bytes = rDNSOriginalIp4DoH.address
-                                        val query4 = StringBuilder()
-                                        for (b in rDNSOriginalIp4Bytes.reversed()) {
-                                            query4.append((b.toInt() and 0xFF).toString())
-                                            query4.append(".")
-                                        }
-                                        query4.append("in-addr.arpa.")
-                                        val dohNamePTR4 =
-                                            org.xbill.DNS.Name.fromString(query4.toString())
-                                        val dohRecordPTR4 = org.xbill.DNS.Record.newRecord(
-                                            dohNamePTR4,
-                                            Type.PTR,
-                                            DClass.IN
-                                        )
-                                        val dohMessagePTR4 =
-                                            org.xbill.DNS.Message.newQuery(dohRecordPTR4)
-                                        val dohBase64DataPTR4 = Base64.encodeToString(
-                                            dohMessagePTR4.toWire(),
-                                            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                                        )
-                                        val dohClientPTR4 = OkHttpClient.Builder().build()
-                                        val submitDOHRequestPTR4 = Request.Builder()
-                                            .url(currentDOHServer.value + "?dns=" + dohBase64DataPTR4)
-                                            .addHeader("Accept", "application/dns-message")
-                                            .get()
-                                            .build()
-                                        val dohRequestPTR4 =
-                                            dohClientPTR4.newCall(submitDOHRequestPTR4).execute()
-                                        if (dohRequestPTR4.isSuccessful) {
-                                            val dohResponseBodyPTR4 = dohRequestPTR4.body.bytes()
-                                            val dohResponsePTR4 =
-                                                org.xbill.DNS.Message(dohResponseBodyPTR4)
-                                                    .getSection(org.xbill.DNS.Section.ANSWER)
-                                            for (r in dohResponsePTR4) {
-                                                if (r is PTRRecord) {
-                                                    isPTR4DOHRequestSuccessful = true
-                                                    item[2][0].value = r.target.toString()
-                                                    noResult = false
-                                                }
-                                            }
-                                            dohRequestPTR4.close()
-
-
-                                        }
-
-
-                                    } catch (e: Exception) {
-                                        Log.e("eachHopHandler", "", e)
-                                        threadMutex.withLock {
-                                            tracerouteThreadsIntList.indices.forEach { index ->
-                                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                                    tracerouteThreadsIntList[index] = 0
-                                                }
-                                            }
-                                            tracerouteThreadsIntList.add(0)
-                                        }
-                                        return@launch
-
-                                    }
-                                    if (isPTR4DOHRequestSuccessful) {
-                                        break
-                                    }
-                                    delay(timeMillis = 100)
-                                    maxPTR4DOHTries -= 1
-
-                                }
-                            } else {
-                                try {
-                                    val rDNSOriginalIp = InetAddress.getByName(item[0][1].value)
-                                    val rDNSOriginalIpBytes = rDNSOriginalIp.address
-                                    val query = StringBuilder()
-                                    for (b in rDNSOriginalIpBytes.reversed()) {
-                                        query.append((b.toInt() and 0xFF).toString())
-                                        query.append(".")
-                                    }
-                                    query.append("in-addr.arpa.")
-
-                                    val lookup = Lookup(query.toString(), Type.PTR)
-                                    val lookupSimpleResolver =
-                                        SimpleResolver(tracerouteDNSServer.value)
-                                    lookupSimpleResolver.tcp = currentDNSMode.value == "tcp"
-                                    lookup.setResolver(lookupSimpleResolver)
-
-                                    val records = lookup.run()
-                                    //item[2][0].value=query.toString()
-                                    if (records != null && records.isNotEmpty()) {
-                                        for (r in records) {
-                                            if (r is PTRRecord) {
-                                                item[2][0].value = r.target.toString()
-                                                noResult = false
-
-                                            }
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    Log.e("eachHopHandler", "", e)
-                                    item[2][0].value = "*"
-                                    threadMutex.withLock {
-                                        tracerouteThreadsIntList.indices.forEach { index ->
-                                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                                tracerouteThreadsIntList[index] = 0
-                                            }
-                                        }
-                                        tracerouteThreadsIntList.add(0)
-                                    }
-                                    return@launch
-                                }
-                            }
-                            if (noResult) {
-                                item[2][0].value = "*"
-                            }
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-
-
-                        }
-                    }
-//                    //prevent duplicate recompose
-//                    singleHopCursor[index].value=item[0][1].value
-                }
-                if (identifyInput(item[0][1].value) == "IPv6") {
-                    LaunchedEffect(Unit) {
-                        scope.launch(Dispatchers.IO) {
-                            val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.add(uniqueID)
-                            }
-                            //ping each hop
-                            //Can't set ttl here: ping can't set unicast time-to-live invalid argument
-                            val ping6Result = nativePingHandler(
-                                ip = item[0][1].value, ttl = "",
-                                count = count.value, timeout = timeout.value
-                            )
-                            val ping6RegexResult = extractRttValues(ping6Result)
-                            if (ping6RegexResult != "") {
-                                item[2][1].value = ping6RegexResult
-                            } else {
-                                item[2][1].value = "*"
-                            }
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-
-
-                        }
-                    }
-                    //RDNS6
-                    LaunchedEffect(Unit) {
-                        scope.launch(Dispatchers.IO) {
-                            val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.add(uniqueID)
-                            }
-
-                            var noResult6 = true
-                            if (currentDNSMode.value == "doh") {
-                                var isPTR6DOHRequestSuccessful = false
-                                var maxPTR6DOHTries = 3
-                                while (maxPTR6DOHTries >= 0) {
-                                    try {
-                                        val ip6HexPartsDOH =
-                                            IPAddressString(item[0][1].value).getAddress()
-                                                .toFullString().replace(":", "")
-                                        val query6 = StringBuilder()
-                                        for (d in ip6HexPartsDOH.reversed()) {
-                                            query6.append(d)
-                                            query6.append('.')
-                                        }
-                                        query6.append("ip6.arpa.")
-                                        val dohNamePTR6 =
-                                            org.xbill.DNS.Name.fromString(query6.toString())
-                                        val dohRecordPTR6 = org.xbill.DNS.Record.newRecord(
-                                            dohNamePTR6,
-                                            Type.PTR,
-                                            DClass.IN
-                                        )
-                                        val dohMessagePTR6 =
-                                            org.xbill.DNS.Message.newQuery(dohRecordPTR6)
-                                        val dohBase64DataPTR6 = Base64.encodeToString(
-                                            dohMessagePTR6.toWire(),
-                                            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                                        )
-                                        val dohClientPTR6 = OkHttpClient.Builder().build()
-                                        val submitDOHRequestPTR6 = Request.Builder()
-                                            .url(currentDOHServer.value + "?dns=" + dohBase64DataPTR6)
-                                            .addHeader("Accept", "application/dns-message")
-                                            .get()
-                                            .build()
-                                        val dohRequestPTR6 =
-                                            dohClientPTR6.newCall(submitDOHRequestPTR6).execute()
-                                        if (dohRequestPTR6.isSuccessful) {
-                                            val dohResponseBodyPTR6 = dohRequestPTR6.body.bytes()
-                                            val dohResponsePTR6 =
-                                                org.xbill.DNS.Message(dohResponseBodyPTR6)
-                                                    .getSection(org.xbill.DNS.Section.ANSWER)
-                                            for (r in dohResponsePTR6) {
-                                                if (r is PTRRecord) {
-                                                    isPTR6DOHRequestSuccessful = true
-                                                    item[2][0].value = r.target.toString()
-                                                    noResult6 = false
-                                                }
-                                            }
-                                            dohRequestPTR6.close()
-
-
-                                        }
-
-
-                                    } catch (e: Exception) {
-                                        Log.e("eachHopHandler", "", e)
-                                        threadMutex.withLock {
-                                            tracerouteThreadsIntList.indices.forEach { index ->
-                                                if (tracerouteThreadsIntList[index] == uniqueID) {
-                                                    tracerouteThreadsIntList[index] = 0
-                                                }
-                                            }
-                                            tracerouteThreadsIntList.add(0)
-                                        }
-                                        return@launch
-
-                                    }
-                                    if (isPTR6DOHRequestSuccessful) {
-                                        break
-                                    }
-                                    delay(timeMillis = 100)
-                                    maxPTR6DOHTries -= 1
-
-                                }
-                            } else {
-                                try {
-                                    val ip6HexParts = IPAddressString(item[0][1].value).getAddress()
-                                        .toFullString().replace(":", "")
-                                    val query6 = StringBuilder()
-                                    for (d in ip6HexParts.reversed()) {
-                                        query6.append(d)
-                                        query6.append('.')
-                                    }
-                                    query6.append("ip6.arpa.")
-                                    val lookup6 = Lookup(query6.toString(), Type.PTR)
-
-                                    val lookup6SimpleResolver =
-                                        SimpleResolver(tracerouteDNSServer.value)
-                                    lookup6SimpleResolver.tcp = currentDNSMode.value == "tcp"
-                                    lookup6.setResolver(lookup6SimpleResolver)
-
-                                    val records6 = lookup6.run()
-                                    if (records6 != null && records6.isNotEmpty()) {
-                                        for (r in records6) {
-                                            if (r is PTRRecord) {
-                                                item[2][0].value = r.target.toString()
-                                                noResult6 = false
-
-                                            }
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    Log.e("eachHopHandler", "", e)
-                                    item[2][0].value = "*"
-                                    threadMutex.withLock {
-                                        tracerouteThreadsIntList.indices.forEach { index ->
-                                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                                tracerouteThreadsIntList[index] = 0
-                                            }
-                                        }
-                                        tracerouteThreadsIntList.add(0)
-                                        return@launch
-                                    }
-                                }
-                            }
-
-
-
-
-                            if (noResult6) {
-                                item[2][0].value = "*"
-                            }
-                            threadMutex.withLock {
-                                tracerouteThreadsIntList.indices.forEach { index ->
-                                    if (tracerouteThreadsIntList[index] == uniqueID) {
-                                        tracerouteThreadsIntList[index] = 0
-                                    }
-                                }
-                                tracerouteThreadsIntList.add(0)
-                            }
-
-
-                        }
-                    }
-
-                }
-
-
-            }
-        }
-
-
-    }
-
 
     private fun nativePingHandler(ip: String, count: String, ttl: String, timeout: String): String {
 
         try {
             var command: String
-            val ipType = identifyInput(ip)
-            if (ipType == IPV4_IDENTIFIER) {
+            val address = literalIp(ip) ?: return ERROR_IDENTIFIER
+            if (address.isIPv4) {
                 command = "ping -n -c $count -W $timeout -t $ttl $ip"
                 if (ttl == "") {
                     command = "ping -n -c $count -W $timeout $ip"
                 }
-            } else if (ipType == IPV6_IDENTIFIER) {
+            } else if (address.isIPv6) {
                 command = "ping6 -n -c $count -W $timeout -t $ttl $ip"
                 if (ttl == "") {
                     command = "ping6 -n -c $count -W $timeout $ip"
@@ -2460,66 +556,4 @@ internal class TracerouteHandler(private val ui: UiStrings) {
 
 
     }
-
-    fun identifyInput(input: String): String {
-        val ipv4Pattern = Pattern.compile(
-            "^(?!255\\.255\\.255\\.255$)([1-9]|[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5])(\\.(\\d|[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5])){3}$"
-        )
-        val ipv6Pattern1 = Pattern.compile(
-            "^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$"
-        )
-        val ipv6Pattern2 = Pattern.compile(
-            "^(([0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4})*)?)::((([0-9A-Fa-f]{1,4}:)*[0-9A-Fa-f]{1,4})?)$"
-        )
-        val hostnamePattern = Pattern.compile(
-            "^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\\-]*[a-zA-Z0-9])\\.)*([A-Za-z][A-Za-z0-9]*)$"
-
-        )
-        if (ipv4Pattern.matcher(input).matches()) {
-            return IPV4_IDENTIFIER
-        }
-
-        if (ipv6Pattern1.matcher(input).matches()) {
-            return IPV6_IDENTIFIER
-        }
-        if (ipv6Pattern2.matcher(input).matches()) {
-            return IPV6_IDENTIFIER
-        }
-        if (hostnamePattern.matcher(input).matches()) {
-            return HOSTNAME_IDENTIFIER
-        }
-        return ERROR_IDENTIFIER
-
-    }
-
-    private fun reservedIPFilter(input: String): String {
-        val address: IPAddress = try {
-            IPAddressString(input).toAddress()
-        } catch (e: AddressStringException) {
-            Log.e("reservedIPFilterHandler", "", e)
-            return ""
-        }
-        val currentCIDRMap = if (identifyInput(input) == IPV4_IDENTIFIER) {
-            RESERVED_IPV4_CIDR
-        } else if (identifyInput(input) == IPV6_IDENTIFIER) {
-            RESERVED_IPV6_CIDR
-        } else {
-            return ""
-        }
-        for ([cidr, name] in currentCIDRMap) {
-            val subnet = try {
-                IPAddressString(cidr).toAddress()
-            } catch (e: AddressStringException) {
-                Log.e("reservedIPFilterHandler", "", e)
-                return ""
-            }
-            if (subnet.contains(address)) {
-                return name
-            }
-        }
-
-        return ""
-    }
-
-
 }

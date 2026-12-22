@@ -36,6 +36,7 @@ The "Compose Color Picker" library is licensed under the MIT License.
 
 package com.surfaceocean.nexttraceroute
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.util.Log
@@ -46,6 +47,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -83,6 +85,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.room.AutoMigration
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
@@ -100,14 +103,24 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+internal fun validMapUrl(raw: String?): String? = raw?.trim()?.let(::webEndpoint)?.toString()
+
+internal fun openMap(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, url, Toast.LENGTH_LONG).show()
+    }
+}
+
 @Entity(tableName = "history")
 data class HistoryData(
     @PrimaryKey val uuid: String = UUID.randomUUID().toString(),
     @ColumnInfo(name = "timestamp") val timeStamp: Long = System.currentTimeMillis(),
     @ColumnInfo(name = "ip") val ip: String,
     @ColumnInfo(name = "domain") val domain: String,
-    @ColumnInfo(name = "history ") val history: String
-
+    @ColumnInfo(name = "history ") val history: String,
+    val mapUrl: String? = null
 )
 
 @Dao
@@ -143,7 +156,12 @@ interface HistoryDao {
     suspend fun deleteAll(): Int
 }
 
-@Database(entities = [HistoryData::class], version = 1, exportSchema = true)
+@Database(
+    entities = [HistoryData::class],
+    version = 2,
+    exportSchema = true,
+    autoMigrations = [AutoMigration(from = 1, to = 2)]
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
 }
@@ -451,6 +469,7 @@ internal fun HistoryPage(
                     }
                     if (currentItemCursor.intValue == allDataIndex) {
                         val scrollState = rememberScrollState()
+                        val mapUrl = remember(item.mapUrl) { validMapUrl(item.mapUrl) }
                         AlertDialog(
                             containerColor = backgroundColor.value,
                             onDismissRequest = {
@@ -472,16 +491,25 @@ internal fun HistoryPage(
 
                             },
                             confirmButton = {
-                                Button(
-                                    onClick = { copyText(UiText.CopyResult, shareText) },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = buttonEnabledColor.value,
-                                        contentColor = buttonTextColor.value,
-                                        disabledContainerColor = buttonDisabledColor.value,
-                                        disabledContentColor = disabledContentColor.value
-                                    )
-                                ) {
-                                    Text(ui[UiText.Copy])
+                                val colors = ButtonDefaults.buttonColors(
+                                    containerColor = buttonEnabledColor.value,
+                                    contentColor = buttonTextColor.value
+                                )
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = { copyText(UiText.CopyResult, shareText) },
+                                        colors = colors
+                                    ) {
+                                        Text(ui[UiText.Copy])
+                                    }
+                                    if (mapUrl != null) {
+                                        Button(
+                                            onClick = { openMap(context, mapUrl) },
+                                            colors = colors
+                                        ) {
+                                            Text(ui[UiText.Map])
+                                        }
+                                    }
                                 }
                             },
                             dismissButton = {

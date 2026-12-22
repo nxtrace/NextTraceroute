@@ -58,8 +58,8 @@ extensions.configure<ApplicationExtension> {
         minSdk = 24
         //noinspection OldTargetApi
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.2.1"
+        versionCode = 22
+        versionName = "0.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

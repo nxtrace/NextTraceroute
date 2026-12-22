@@ -1,0 +1,15 @@
+1. Fixed hostname extraction
+2. Fixed IPv6 address comparison to recognize equivalent representations
+3. Added Internationalized Domain Name (IDN) support
+4. Rewrote the DNS resolution logic
+5. Added support for custom DNS-over-HTTPS (DoH) servers.
+6. Added system DNS support
+7. Decoupled reserved IP address classification from API availability.
+8. Added IP address consistency checks for both V3 and V4 API responses.
+9. Fixed redundant V3 API queries for successfully resolved hops, including after WebSocket reconnections.
+10. Improved the layout of long traceroute results.
+11. Added a map button to history details.
+12. Added clickable RTT statistics with explanations of min, avg, max, and mdev.
+13. Fixed an issue where copying completed traceroute results could lose the original domain name.
+14. Added remaining V4 API quota display to the main title bar and a prompt to obtain a new token when the current token is invalid.
+15. Added a Submit an issue button to the About page linking to GitHub Issues.

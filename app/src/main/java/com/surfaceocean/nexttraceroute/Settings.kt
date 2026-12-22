@@ -82,7 +82,6 @@ import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -106,6 +105,39 @@ import java.io.IOException
 import kotlin.math.roundToInt
 
 internal const val DEFAULT_API_HOST = "api.nxtrace.org"
+
+internal const val CUSTOM_DOH = "custom"
+private val dohPresets = listOf(
+    "https://1.1.1.1/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
+    "https://8.8.8.8/dns-query",
+    "https://[2001:4860:4860::8888]/dns-query",
+    "https://223.5.5.5/dns-query",
+    "https://doh.pub/dns-query",
+    "https://dns.cloudflare.com/dns-query",
+    "https://dns.adguard-dns.com/dns-query",
+    "https://doh.opendns.com/dns-query",
+    "https://dns.google/dns-query",
+    "https://ordns.he.net/dns-query",
+    "https://dns.quad9.net/dns-query"
+)
+
+internal data class DohSettings(
+    val selected: String = dohPresets.first(),
+    val custom: String = ""
+) {
+    val url get() = if (selected == CUSTOM_DOH) custom else selected
+
+    companion object {
+        fun from(settings: Map<String, Any>): DohSettings {
+            val endpoint = settings["currentDOHServer"] as? String ?: dohPresets.first()
+            val custom = settings["customDOHServer"] as? String ?: ""
+            return if (endpoint !in dohPresets || settings["useCustomDoH"] == true) {
+                DohSettings(CUSTOM_DOH, endpoint)
+            } else DohSettings(endpoint, custom)
+        }
+    }
+}
 
 // Separate from the short-lived v3 token that is cleared on every trace.
 internal class ApiV4Settings(val enabled: Boolean = false, token: String = DEFAULT_TOKEN) {
@@ -143,7 +175,8 @@ internal fun Context.readSettings(): Map<String, Any> {
         emptyMap()
     }
     // Initialize new installs and upgrade existing files without resetting unrelated settings.
-    val initialized = settings + ApiV4Settings.from(settings).toMap()
+    val initialized =
+        mapOf("currentDNSMode" to SYSTEM_DNS) + settings + ApiV4Settings.from(settings).toMap()
     if (initialized != settings) {
         try {
             saveSettings(initialized)
@@ -271,7 +304,7 @@ internal fun SettingsColumn(
     currentLanguage: MutableState<String>, isTraceMapEnabled: MutableState<Boolean>,
     maxTraceTTL: MutableIntState, traceTimeout: MutableState<String>,
     traceCount: MutableState<String>, currentDNSMode: MutableState<String>,
-    tracerouteDNSServer: MutableState<String>, currentDOHServer: MutableState<String>,
+    tracerouteDNSServer: MutableState<String>, currentDOHServer: MutableState<DohSettings>,
     apiHostNamePOW: MutableState<String>, apiDNSNamePOW: MutableState<String>,
     apiHostName: MutableState<String>, apiDNSName: MutableState<String>,
     apiV4: MutableState<ApiV4Settings>,
@@ -292,7 +325,6 @@ internal fun SettingsColumn(
     // Preview the selected language here. Only Save applies it to the rest of the app.
     val selectedUiLanguage = remember(uiLanguage.value) { mutableStateOf(uiLanguage.value) }
     val ui = rememberUiStrings(selectedUiLanguage.value)
-    val trHandler = remember(ui) { TracerouteHandler(ui) }
     val scrollState = rememberScrollState()
     val apiLanguages = mapOf(
         "Default" to ui[UiText.ApiDefault],
@@ -308,27 +340,16 @@ internal fun SettingsColumn(
     val maxHopSliderValue = remember { mutableFloatStateOf(30f) }
     val maxTimeoutSliderValue = remember { mutableFloatStateOf(1f) }
     val maxPacketCountSliderValue = remember { mutableFloatStateOf(5f) }
-    val dnsModes = mapOf("udp" to ui[UiText.Udp], "tcp" to ui[UiText.Tcp], "doh" to ui[UiText.Doh])
+    val dnsModes = mapOf(
+        SYSTEM_DNS to ui[UiText.SystemDns],
+        "udp" to ui[UiText.Udp], "tcp" to ui[UiText.Tcp], "doh" to ui[UiText.Doh]
+    )
     val selectedDnsMode = remember(currentDNSMode.value) {
-        mutableStateOf(currentDNSMode.value.takeIf { it in dnsModes } ?: "udp")
+        mutableStateOf(currentDNSMode.value.takeIf { it in dnsModes } ?: SYSTEM_DNS)
     }
     val dnsServerText = remember { mutableStateOf("") }
-    val dohServersExpanded = remember { mutableStateOf(false) }
-    val dohServersSelectedIndex = remember { mutableIntStateOf(0) }
-    val dohServersOptions = listOf(
-        "https://1.1.1.1/dns-query",
-        "https://[2606:4700:4700::1111]/dns-query",
-        "https://8.8.8.8/dns-query",
-        "https://[2001:4860:4860::8888]/dns-query",
-        "https://223.5.5.5/dns-query",
-        "https://doh.pub/dns-query",
-        "https://dns.cloudflare.com/dns-query",
-        "https://dns.adguard-dns.com/dns-query",
-        "https://doh.opendns.com/dns-query",
-        "https://dns.google/dns-query",
-        "https://ordns.he.net/dns-query",
-        "https://dns.quad9.net/dns-query"
-    )
+    val dohOptions = dohPresets.associateWith { it } + (CUSTOM_DOH to ui[UiText.CustomDoh])
+    var doh by remember { mutableStateOf(currentDOHServer.value) }
     val powHostNameText = remember { mutableStateOf("") }
     val powDNSNameText = remember { mutableStateOf("") }
     val apiHostNameText = remember { mutableStateOf(apiHostName.value) }
@@ -375,8 +396,6 @@ internal fun SettingsColumn(
         maxTimeoutSliderValue.floatValue = traceTimeout.value.toFloat()
         maxPacketCountSliderValue.floatValue = traceCount.value.toFloat()
         dnsServerText.value = tracerouteDNSServer.value
-        dohServersSelectedIndex.intValue =
-            dohServersOptions.indexOf(currentDOHServer.value).coerceAtLeast(0)
         powHostNameText.value = apiHostNamePOW.value
         powDNSNameText.value = apiDNSNamePOW.value
     }
@@ -441,64 +460,62 @@ internal fun SettingsColumn(
             modifier = Modifier.alignByBaseline(),
             onClick = {
                 val errors = mutableListOf<String>()
-                isTraceMapEnabled.value = enableTraceMapCheckedState.value
-                maxTraceTTL.intValue = maxHopSliderValue.floatValue.toInt()
-                traceTimeout.value = maxTimeoutSliderValue.floatValue.toInt().toString()
-                traceCount.value = maxPacketCountSliderValue.floatValue.toInt().toString()
-                currentDNSMode.value = selectedDnsMode.value
-                if (trHandler.identifyInput(dnsServerText.value) == IPV4_IDENTIFIER ||
-                    trHandler.identifyInput(dnsServerText.value) == IPV6_IDENTIFIER
-                ) {
-                    tracerouteDNSServer.value = dnsServerText.value
-                } else {
+                val mode = selectedDnsMode.value
+                val server = dnsServerText.value.trim()
+                if (mode in listOf("udp", "tcp") && literalIp(server) == null) {
                     errors += ui[UiText.InvalidDnsServer]
                 }
-                currentDOHServer.value = dohServersOptions[dohServersSelectedIndex.intValue]
-                if (trHandler.identifyInput(powHostNameText.value) == HOSTNAME_IDENTIFIER) {
-                    apiHostNamePOW.value = powHostNameText.value
-                } else {
-                    errors += ui[UiText.InvalidPowHost]
+                if (mode == "doh" && dohEndpoint(doh.url) == null) {
+                    errors += ui[UiText.InvalidDoh]
                 }
-                if (trHandler.identifyInput(powDNSNameText.value) == IPV4_IDENTIFIER ||
-                    trHandler.identifyInput(powDNSNameText.value) == IPV6_IDENTIFIER ||
-                    trHandler.identifyInput(powDNSNameText.value) == HOSTNAME_IDENTIFIER
-                ) {
-                    apiDNSNamePOW.value = powDNSNameText.value
-                } else {
-                    errors += ui[UiText.InvalidPowDns]
-                }
+                fun endpoint(value: String): String? =
+                    if (literalIp(value) != null) value else asciiDomain(value)
 
-                if (trHandler.identifyInput(apiHostNameText.value) != HOSTNAME_IDENTIFIER) {
-                    errors += ui[UiText.InvalidApiHost]
-                }
-
-                if (trHandler.identifyInput(apiDNSNameText.value) == ERROR_IDENTIFIER) {
-                    errors += ui[UiText.InvalidApiDns]
-                }
+                val powHost = asciiDomain(powHostNameText.value).orEmpty()
+                val powDns = endpoint(powDNSNameText.value).orEmpty()
+                val apiHost = asciiDomain(apiHostNameText.value).orEmpty()
+                val apiDns = endpoint(apiDNSNameText.value).orEmpty()
+                if (powHost.isEmpty()) errors += ui[UiText.InvalidPowHost]
+                if (powDns.isEmpty()) errors += ui[UiText.InvalidPowDns]
+                if (apiHost.isEmpty()) errors += ui[UiText.InvalidApiHost]
+                if (apiDns.isEmpty()) errors += ui[UiText.InvalidApiDns]
 
                 if (errors.isNotEmpty()) {
                     Toast.makeText(context, errors.joinToString("\n"), Toast.LENGTH_LONG).show()
                 } else {
                     val v4 = ApiV4Settings(enableApiV4, apiV4Token)
+                    val dnsIp = server.takeIf { literalIp(it) != null } ?: tracerouteDNSServer.value
+                    val savedDoh = if (dohEndpoint(doh.url) != null) doh else currentDOHServer.value
                     val savingSettingsMap = mapOf(
                         "uiLanguage" to selectedUiLanguage.value.tag,
                         "currentLanguage" to selectedApiLanguage.value,
-                        "isTraceMapEnabled" to isTraceMapEnabled.value,
-                        "maxTraceTTL" to maxTraceTTL.intValue.toString(),
-                        "traceTimeout" to traceTimeout.value,
-                        "traceCount" to traceCount.value,
-                        "currentDNSMode" to currentDNSMode.value,
-                        "tracerouteDNSServer" to tracerouteDNSServer.value,
-                        "currentDOHServer" to currentDOHServer.value,
-                        "apiHostNamePOW" to apiHostNamePOW.value,
-                        "apiDNSNamePOW" to apiDNSNamePOW.value,
-                        "apiHostName" to apiHostNameText.value,
-                        "apiDNSName" to apiDNSNameText.value
+                        "isTraceMapEnabled" to enableTraceMapCheckedState.value,
+                        "maxTraceTTL" to maxHopSliderValue.floatValue.toInt().toString(),
+                        "traceTimeout" to maxTimeoutSliderValue.floatValue.toInt().toString(),
+                        "traceCount" to maxPacketCountSliderValue.floatValue.toInt().toString(),
+                        "currentDNSMode" to mode,
+                        "tracerouteDNSServer" to dnsIp,
+                        "currentDOHServer" to savedDoh.url,
+                        "customDOHServer" to savedDoh.custom,
+                        "useCustomDoH" to (savedDoh.selected == CUSTOM_DOH),
+                        "apiHostNamePOW" to powHost,
+                        "apiDNSNamePOW" to powDns,
+                        "apiHostName" to apiHost,
+                        "apiDNSName" to apiDns
                     ) + v4.toMap() + palette.map { [option, color] -> option.settingsKey to color.toArgb() }
                     try {
                         context.saveSettings(savingSettingsMap)
-                        apiHostName.value = apiHostNameText.value
-                        apiDNSName.value = apiDNSNameText.value
+                        isTraceMapEnabled.value = enableTraceMapCheckedState.value
+                        maxTraceTTL.intValue = maxHopSliderValue.floatValue.toInt()
+                        traceTimeout.value = maxTimeoutSliderValue.floatValue.toInt().toString()
+                        traceCount.value = maxPacketCountSliderValue.floatValue.toInt().toString()
+                        currentDNSMode.value = mode
+                        tracerouteDNSServer.value = dnsIp
+                        currentDOHServer.value = savedDoh
+                        apiHostNamePOW.value = powHost
+                        apiDNSNamePOW.value = powDns
+                        apiHostName.value = apiHost
+                        apiDNSName.value = apiDns
                         apiV4.value = v4
                         apiV4Token = v4.token
                         savedColors.forEach { [option, state] ->
@@ -646,73 +663,62 @@ internal fun SettingsColumn(
             textColor = previewText,
             backgroundColor = previewBackground
         ) { selectedDnsMode.value = it }
-        HorizontalDivider(color = previewBorder, thickness = 1.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 1.dp),
-            horizontalArrangement = Arrangement.Start,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(ui[UiText.DnsServer], color = previewText)
-            TextField(
-                keyboardOptions = KeyboardOptions.Default.copy(
-                    imeAction = ImeAction.Done
-                ),
-                keyboardActions = KeyboardActions(
-                    onDone = {
-                        keyboardController?.hide()
-                    }
-                ),
-                singleLine = true,
-                value = dnsServerText.value,
-                onValueChange = {
-                    dnsServerText.value = it
-                    dnsServerText.value = dnsServerText.value.replace("\n", "").trim()
-                },
-                colors = fieldColors,
-                placeholder = {
-                    Text(ui[UiText.IpHint], color = previewText)
-                },
-                modifier = modifier
+        if (selectedDnsMode.value == "udp" || selectedDnsMode.value == "tcp") {
+            HorizontalDivider(color = previewBorder, thickness = 1.dp)
+            Row(
+                modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 20.dp)
-            )
-
-        }
-        HorizontalDivider(color = previewBorder, thickness = 1.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 1.dp),
-            horizontalArrangement = Arrangement.Start,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(ui[UiText.DohServer], color = previewText)
-            Spacer(modifier = Modifier.width(12.dp))
-            TextButton(
-                onClick = { dohServersExpanded.value = true },
-                border = BorderStroke(2.dp, previewText),
-                shape = RoundedCornerShape(8.dp)
+                    .padding(bottom = 1.dp),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = dohServersOptions[dohServersSelectedIndex.intValue],
-                    color = previewText
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(ui[UiText.DnsServer], color = previewText)
+                TextField(
+                    keyboardOptions = KeyboardOptions.Default.copy(
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            keyboardController?.hide()
+                        }
+                    ),
+                    singleLine = true,
+                    value = dnsServerText.value,
+                    onValueChange = {
+                        dnsServerText.value = it
+                        dnsServerText.value = dnsServerText.value.replace("\n", "").trim()
+                    },
+                    colors = fieldColors,
+                    placeholder = {
+                        Text(ui[UiText.IpHint], color = previewText)
+                    },
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 20.dp)
                 )
+
             }
-            DropdownMenu(
-                modifier = Modifier.background(previewBackground),
-                expanded = dohServersExpanded.value,
-                onDismissRequest = { dohServersExpanded.value = false }
-            ) {
-                dohServersOptions.forEachIndexed { index, text ->
-                    DropdownMenuItem(onClick = {
-                        dohServersSelectedIndex.intValue = index
-                        dohServersExpanded.value = false
-                    }, text = { Text(text = text, color = previewText) })
-                }
+        } else if (selectedDnsMode.value == "doh") {
+            HorizontalDivider(color = previewBorder, thickness = 1.dp)
+            ChoiceRow(
+                label = ui[UiText.DohServer],
+                options = dohOptions,
+                selected = doh.selected,
+                textColor = previewText,
+                backgroundColor = previewBackground
+            ) { doh = doh.copy(selected = it) }
+            if (doh.selected == CUSTOM_DOH) {
+                TextField(
+                    value = doh.custom,
+                    onValueChange = { doh = doh.copy(custom = it.trim()) },
+                    placeholder = { Text("https://example.com/dns-query", color = previewText) },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() })
+                )
             }
         }
         HorizontalDivider(color = previewBorder, thickness = 1.dp)

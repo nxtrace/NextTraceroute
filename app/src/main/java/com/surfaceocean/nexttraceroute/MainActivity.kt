@@ -44,7 +44,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
-import android.util.Patterns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -55,6 +54,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -78,6 +78,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -123,15 +124,16 @@ import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.room.withTransaction
 import com.surfaceocean.nexttraceroute.ui.theme.NextTracerouteTheme
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import kotlin.time.Duration.Companion.milliseconds
 
 private const val LEGACY_API_HOST = "origin-fallback.nxtrace.org"
+private const val PROJECT_URL = "https://github.com/nxtrace/NextTraceroute"
 
 private fun Map<String, Any>.apiAddress(key: String): String {
     val address = this[key] as? String ?: return DEFAULT_API_HOST
@@ -166,7 +168,6 @@ class MainActivity : ComponentActivity() {
                     //color = MaterialTheme.colorScheme.background,
                     color = backgroundColor.value
                 ) {
-                    org.xbill.DNS.config.AndroidResolverConfigProvider.setContext(this)
                     val isSearchBarEnabled = remember { mutableStateOf(true) }
                     val currentPage = remember { mutableStateOf("main") }
                     val context = LocalContext.current
@@ -178,8 +179,8 @@ class MainActivity : ComponentActivity() {
                     val maxTraceTTL = remember { mutableIntStateOf(30) }
                     val traceTimeout = remember { mutableStateOf("1") }
                     val traceCount = remember { mutableStateOf("5") }
-                    val currentDNSMode = remember { mutableStateOf("udp") }
-                    val currentDOHServer = remember { mutableStateOf("https://1.1.1.1/dns-query") }
+                    val currentDNSMode = remember { mutableStateOf(SYSTEM_DNS) }
+                    val currentDOHServer = remember { mutableStateOf(DohSettings()) }
                     val tracerouteDNSServer = remember { mutableStateOf("1.1.1.1") }
                     val apiHostNamePOW = remember { mutableStateOf(DEFAULT_API_HOST) }
                     val apiDNSNamePOW = remember { mutableStateOf(DEFAULT_API_HOST) }
@@ -215,15 +216,13 @@ class MainActivity : ComponentActivity() {
                                 ?.let { maxTraceTTL.intValue = it }
                             (settings["traceTimeout"] as? String)?.let { traceTimeout.value = it }
                             (settings["traceCount"] as? String)?.let { traceCount.value = it }
-                            (settings["currentDNSMode"] as? String)?.let {
-                                currentDNSMode.value = it
-                            }
+                            currentDNSMode.value = (settings["currentDNSMode"] as? String)
+                                ?.takeIf { it in listOf(SYSTEM_DNS, "udp", "tcp", "doh") }
+                                ?: SYSTEM_DNS
                             (settings["tracerouteDNSServer"] as? String)?.let {
                                 tracerouteDNSServer.value = it
                             }
-                            (settings["currentDOHServer"] as? String)?.let {
-                                currentDOHServer.value = it
-                            }
+                            currentDOHServer.value = DohSettings.from(settings)
                             fun restoreColor(key: String, state: MutableState<Color>) {
                                 (settings[key] as? Number)?.let { state.value = Color(it.toInt()) }
                             }
@@ -246,8 +245,41 @@ class MainActivity : ComponentActivity() {
                     }
                     if (!settingsLoaded.value) return@Surface
                     val ui = rememberUiStrings(uiLanguage.value)
+                    val dns = remember(
+                        currentDNSMode.value,
+                        tracerouteDNSServer.value,
+                        currentDOHServer.value
+                    ) {
+                        if (currentDNSMode.value != SYSTEM_DNS) {
+                            org.xbill.DNS.config.AndroidResolverConfigProvider.setContext(
+                                applicationContext
+                            )
+                        }
+                        TraceDns(
+                            currentDNSMode.value,
+                            tracerouteDNSServer.value,
+                            currentDOHServer.value.url
+                        )
+                    }
+                    val quota = remember(apiV4.value, apiHostName.value, apiDNSName.value, dns) {
+                        mutableStateOf<ApiQuota>(
+                            if (apiV4.value.hasToken) ApiQuota.Unknown else ApiQuota.InvalidToken
+                        )
+                    }
+                    LaunchedEffect(quota) {
+                        val settings = apiV4.value
+                        if (settings.enabled && settings.hasToken) {
+                            val host = apiHostName.value
+                            val route = dns.forHost(host, apiDNSName.value)
+                            val initial = withContext(Dispatchers.IO) {
+                                val http = OkHttpClient.Builder().dns(route).build()
+                                NextTraceApiV4(settings, host, http).initialQuota()
+                            }
+                            // A trace might already have reported a newer balance.
+                            if (quota.value == ApiQuota.Unknown) quota.value = initial
+                        }
+                    }
 
-                    //scroll to first line after run button is pressed
                     LaunchedEffect(Unit) {
                         while (true) {
                             if (isScrollToFirstLineTriggered.value) {
@@ -333,6 +365,7 @@ class MainActivity : ComponentActivity() {
                                 MyTopAppBar(
                                     ui = ui,
                                     apiHostName = apiHostName.value,
+                                    quota = quota.value.takeIf { apiV4.value.enabled },
                                     currentPage = currentPage,
                                     isSearchBarEnabled = isSearchBarEnabled,
                                     context = context,
@@ -349,16 +382,15 @@ class MainActivity : ComponentActivity() {
                                     isTraceMapEnabled = isTraceMapEnabled,
                                     maxTraceTTL = maxTraceTTL,
                                     traceTimeout = traceTimeout,
+                                    dns = dns,
+                                    quota = quota,
                                     traceCount = traceCount,
-                                    tracerouteDNSServer = tracerouteDNSServer,
                                     apiHostNamePOW = apiHostNamePOW,
                                     apiDNSNamePOW = apiDNSNamePOW,
                                     apiHostName = apiHostName,
                                     apiDNSName = apiDNSName,
                                     apiV4 = apiV4.value,
                                     context = context,
-                                    currentDOHServer = currentDOHServer,
-                                    currentDNSMode = currentDNSMode,
                                     listState = listState,
                                     isScrollToFirstLineTriggered = isScrollToFirstLineTriggered,
                                     historyDao = historyDao,
@@ -384,7 +416,9 @@ class MainActivity : ComponentActivity() {
                                     currentPage = currentPage,
                                     borderColor = borderColor,
                                     genericTextColor = genericTextColor,
-                                    navigationIconColor = navigationIconColor
+                                    navigationIconColor = navigationIconColor,
+                                    buttonEnabledColor = buttonEnabledColor,
+                                    buttonTextColor = buttonTextColor
                                 )
                             }
                         }
@@ -404,12 +438,14 @@ internal fun AboutPage(
     currentPage: MutableState<String>,
     borderColor: MutableState<Color>,
     genericTextColor: MutableState<Color>,
-    navigationIconColor: MutableState<Color>
-
+    navigationIconColor: MutableState<Color>,
+    buttonEnabledColor: MutableState<Color>,
+    buttonTextColor: MutableState<Color>
 ) {
     BackHandler {
         currentPage.value = "main"
     }
+    val context = LocalContext.current
     val scrollState = rememberScrollState()
 
     Row(
@@ -429,6 +465,22 @@ internal fun AboutPage(
                 tint = navigationIconColor.value
             )
         }
+        Button(
+            onClick = {
+                val issuesUrl = "$PROJECT_URL/issues"
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, issuesUrl.toUri()))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(context, issuesUrl, Toast.LENGTH_LONG).show()
+                }
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = buttonEnabledColor.value,
+                contentColor = buttonTextColor.value
+            )
+        ) {
+            Text(ui[UiText.SubmitIssue])
+        }
     }
     Spacer(modifier = Modifier.height(8.dp))
 
@@ -439,7 +491,7 @@ internal fun AboutPage(
                 UiText.AboutIntro,
                 BuildConfig.VERSION_NAME,
                 "r2qb8uc5@protonmail.com",
-                "https://github.com/nxtrace/NextTraceroute"
+                PROJECT_URL
             ) + "\n" +
                     "This program is free software: you can redistribute it and/or modify\n" +
                     "it under the terms of the GNU General Public License as published by\n" +
@@ -475,6 +527,7 @@ internal fun AboutPage(
 internal fun MyTopAppBar(
     ui: UiStrings,
     apiHostName: String,
+    quota: ApiQuota?,
     modifier: Modifier = Modifier,
     currentPage: MutableState<String>,
     isSearchBarEnabled: MutableState<Boolean>,
@@ -496,13 +549,23 @@ internal fun MyTopAppBar(
             subtitleContentColor = genericTextColor.value
         ),
         title = {
-            Text(
-                ui[UiText.AppName],
-                style = TextStyle(
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold
+            Column {
+                Text(
+                    ui[UiText.AppName],
+                    style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                 )
-            )
+                if (quota != null) {
+                    val label = when (quota) {
+                        ApiQuota.InvalidToken -> ui[UiText.GetNewToken]
+                        ApiQuota.Unknown -> ui.format(UiText.QuotaRemaining, "—")
+                        is ApiQuota.Remaining -> ui.format(
+                            UiText.QuotaRemaining,
+                            quota.value.toString()
+                        )
+                    }
+                    Text(label, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1)
+                }
+            }
         },
         modifier = modifier
             .border(1.dp, borderColor.value)
@@ -567,6 +630,20 @@ internal fun MyTopAppBar(
                     modifier = Modifier.background(backgroundColor.value),
                     text = {
                         Text(
+                            ui[UiText.PrivacyPolicy],
+                            color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
+                        )
+                    },
+                    onClick = {
+                        val privacyURL = "$PROJECT_URL/blob/master/PrivacyPolicy.md"
+                        context.startActivity(Intent(Intent.ACTION_VIEW, privacyURL.toUri()))
+                    },
+                    enabled = isSearchBarEnabled.value
+                )
+                DropdownMenuItem(
+                    modifier = Modifier.background(backgroundColor.value),
+                    text = {
+                        Text(
                             ui[UiText.About],
                             color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
                         )
@@ -577,126 +654,12 @@ internal fun MyTopAppBar(
                     },
                     enabled = isSearchBarEnabled.value
                 )
-                DropdownMenuItem(
-                    modifier = Modifier.background(backgroundColor.value),
-                    text = {
-                        Text(
-                            ui[UiText.PrivacyPolicy],
-                            color = if (isSearchBarEnabled.value) genericTextColor.value else disabledContentColor.value
-                        )
-                    },
-                    onClick = {
-                        val privacyURL =
-                            "https://github.com/nxtrace/NextTraceroute/blob/master/PrivacyPolicy.md"
-                        context.startActivity(
-                            Intent(
-                                Intent.ACTION_VIEW,
-                                privacyURL.toUri()
-                            )
-                        )
-                    },
-                    enabled = isSearchBarEnabled.value
-                )
             }
         }
     )
 
 }
 
-
-@Composable
-fun CheckThreadsStatus(
-    scope: CoroutineScope,
-    mutex: Mutex,
-    tracerouteThreadsIntList: MutableList<Int>,
-    isSearchBarEnabled: MutableState<Boolean>,
-    multipleIps: MutableList<MutableState<String>>,
-    isDNSInProgress: MutableState<Boolean>,
-    currentDomain: MutableState<String>,
-    searchText: MutableState<String>,
-    copyHistory: MutableState<String>,
-    historyDao: HistoryDao,
-    db: AppDatabase
-) {
-    LaunchedEffect(Unit) {
-        scope.launch(Dispatchers.IO) {
-            delay(timeMillis = 200)
-            while (isDNSInProgress.value) {
-                return@launch
-            }
-            var allDone = true
-            delay(timeMillis = 10000)
-            while (allDone) {
-                delay(timeMillis = 1000)
-                if (tracerouteThreadsIntList.all { it == 0 }) {
-                    allDone = false
-                }
-
-            }
-            mutex.withLock {
-                tracerouteThreadsIntList.removeAll { it == 0 }
-            }
-            //tracerouteThreadsIntList.clear()
-            if (multipleIps.isEmpty()) {
-                isSearchBarEnabled.value = true
-                //Add history after all threads are finished
-                val historyData = HistoryData(
-                    ip = searchText.value,
-                    domain = currentDomain.value,
-                    history = copyHistory.value
-                )
-                db.withTransaction {
-                    historyDao.insertHistory(historyData)
-                }
-                currentDomain.value = ""
-            }
-        }
-    }
-
-}
-
-
-fun clearData(
-    multipleIps: MutableList<MutableState<String>>,
-    insertErrorText: MutableState<String>,
-    nativePingCheckErrorText: MutableState<String>,
-    singleHopCursor: MutableList<MutableState<String>>,
-    gridDataList: MutableList<MutableList<MutableList<MutableState<String>>>>,
-    testAPIText: MutableState<String>,
-    preferredAPIIp: MutableState<String>,
-    apiDNSList: MutableList<String>,
-    apiToken: MutableState<String>,
-    preferredAPIIpPOW: MutableState<String>,
-    apiDNSListPOW: MutableList<String>,
-    traceMapThreadsMapList: MutableList<List<MutableMap<String, Any?>>>,
-    traceMapURL: MutableState<String>, isAPIFinished: MutableState<Boolean>,
-    copyHistory: MutableState<String>
-) {
-    copyHistory.value = ""
-    isAPIFinished.value = false
-    traceMapURL.value = ""
-    testAPIText.value = ""
-    preferredAPIIp.value = ""
-    apiDNSList.clear()
-    apiDNSListPOW.clear()
-    preferredAPIIpPOW.value = ""
-    apiToken.value = ""
-    multipleIps.clear()
-    nativePingCheckErrorText.value = ""
-    insertErrorText.value = ""
-    traceMapThreadsMapList.clear()
-    singleHopCursor.forEach { i ->
-        i.value = ""
-    }
-    for (gridRow in gridDataList) {
-        for (gridColumn in gridRow) {
-            for (i in gridColumn) {
-                i.value = ""
-            }
-        }
-    }
-
-}
 
 @Composable
 internal fun rememberCopyText(ui: UiStrings): (UiText, String) -> Unit {
@@ -720,13 +683,12 @@ internal fun MainColumn(
     ui: UiStrings,
     currentLanguage: MutableState<String>, isTraceMapEnabled: MutableState<Boolean>,
     maxTraceTTL: MutableIntState, traceTimeout: MutableState<String>,
-    traceCount: MutableState<String>, tracerouteDNSServer: MutableState<String>,
+    traceCount: MutableState<String>, dns: TraceDns,
     apiHostNamePOW: MutableState<String>, apiDNSNamePOW: MutableState<String>,
     apiHostName: MutableState<String>, apiDNSName: MutableState<String>,
     apiV4: ApiV4Settings,
     context: Context, isSearchBarEnabled: MutableState<Boolean>,
-    currentDOHServer: MutableState<String>,
-    currentDNSMode: MutableState<String>, listState: LazyListState,
+    quota: MutableState<ApiQuota>, listState: LazyListState,
     isScrollToFirstLineTriggered: MutableState<Boolean>,
     historyDao: HistoryDao, db: AppDatabase,
     borderColor: MutableState<Color>,
@@ -741,62 +703,103 @@ internal fun MainColumn(
     resultPingColor: MutableState<Color>
 ) {
 
-    val threadMutex = Mutex()
-    val tracerouteThreadsIntList = remember { mutableStateListOf<Int>() }
-    val traceMapThreadsMapList = remember { mutableListOf<List<MutableMap<String, Any?>>>() }
-    val traceMapURL = remember { mutableStateOf("") }
-    val multipleIps = remember { mutableStateListOf<MutableState<String>>() }
-    val isDNSInProgress = remember { mutableStateOf(false) }
+    var multipleIps by remember { mutableStateOf(emptyList<String>()) }
+    var running by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<HistoryData?>(null) }
+    var selectedRtt by remember { mutableStateOf<String?>(null) }
     val isNativePing4Available = remember { mutableStateOf(true) }
     val isNativePing6Available = remember { mutableStateOf(true) }
     val nativePingCheckErrorText = remember { mutableStateOf("") }
-    val isButtonClicked = remember { mutableStateOf(false) }
-    val singleHopCursor = remember(maxTraceTTL.intValue) {
-        MutableList(maxTraceTTL.intValue) { mutableStateOf("") }
-    }
     val insertErrorText = remember { mutableStateOf("") }
     val coroutineScope = rememberCoroutineScope()
     val searchText = remember { mutableStateOf("") }
     val copyText = rememberCopyText(ui)
     val keyboardController = LocalSoftwareKeyboardController.current
     val trHandler = remember(ui) { TracerouteHandler(ui) }
-
-
-    val preferredAPIIpPOW = remember { mutableStateOf("") }
-    val apiDNSListPOW = remember { mutableListOf<String>() }
-    val apiToken = remember { mutableStateOf("") }
-    val preferredAPIIp = remember { mutableStateOf("") }
-    val apiDNSList = remember { mutableListOf<String>() }
-    val isAPIFinished = remember { mutableStateOf(false) }
-
-    val currentDomain = remember { mutableStateOf("") }
-
-    val basicGridData = remember {
-        mutableStateListOf(
-            mutableStateListOf(
-                mutableStateOf(""), mutableStateOf(""),
-                mutableStateOf(""), mutableStateOf("")
-            ),
-            mutableStateListOf(mutableStateOf("")),
-            mutableStateListOf(mutableStateOf(""), mutableStateOf(""))
-        )
-    }
+    val testText = remember { mutableStateOf("") }
     val gridDataList = remember(maxTraceTTL.intValue) {
-        mutableStateListOf<MutableList<MutableList<MutableState<String>>>>().apply {
-            repeat(maxTraceTTL.intValue) {
-                add(basicGridData.map { row ->
-                    row.map { item ->
-                        mutableStateOf(item.value)
-                    }.toMutableList()
-                }.toMutableList())
+        List(maxTraceTTL.intValue) {
+            listOf(4, 1, 2).map { size -> List(size) { mutableStateOf("") } }
+        }
+    }
+
+    fun runTrace(input: String, domain: String = "") {
+        if (running) return
+        val target = traceHost(input)
+        if (target == null) {
+            Toast.makeText(context, ui[UiText.InvalidInput], Toast.LENGTH_LONG).show()
+            return
+        }
+        keyboardController?.hide()
+        searchText.value = target
+        isSearchBarEnabled.value = false
+        running = true
+        result = null
+        multipleIps = emptyList()
+        testText.value = ""
+        insertErrorText.value = ""
+        gridDataList.forEach { hop -> hop.forEach { row -> row.forEach { it.value = "" } } }
+        isScrollToFirstLineTriggered.value = true
+        coroutineScope.launch {
+            try {
+                if (literalIp(target) == null) {
+                    multipleIps = dns.resolve(target).mapNotNull { it.hostAddress }.distinct()
+                    if (multipleIps.isEmpty()) insertErrorText.value = ui[UiText.NoDnsResponse]
+                    return@launch
+                }
+                val started = android.os.SystemClock.elapsedRealtime()
+                withContext(Dispatchers.IO) {
+                    trHandler.testNativePing(
+                        isNativePing4Available, isNativePing6Available, nativePingCheckErrorText
+                    )
+                }
+                val mapUrl = trHandler.trace(
+                    target, gridDataList, traceCount.value, traceTimeout.value, dns,
+                    apiHostName.value, apiDNSName.value, apiHostNamePOW.value, apiDNSNamePOW.value,
+                    apiV4, quota, currentLanguage.value, isTraceMapEnabled.value, testText, context
+                )
+                val body = gridDataList.filter { it[0][0].value.isNotEmpty() }
+                    .joinToString("\n") { hop ->
+                        hop.joinToString("\n") { row -> row.joinToString(", ") { it.value } }
+                    }
+                // Keep the resolved address and original name together. Editing the search
+                // field after a run must not change what Copy or History reports.
+                val completed =
+                    HistoryData(ip = target, domain = domain, history = body, mapUrl = mapUrl)
+                result = completed
+                running = false
+                // Retain the existing minimum interval before another trace can start.
+                delay((10_000L - (android.os.SystemClock.elapsedRealtime() - started)).milliseconds)
+                db.withTransaction { historyDao.insertHistory(completed) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                Log.e("MainColumn", "Could not complete trace", e)
+                if (result == null) insertErrorText.value = ui[UiText.NoDnsResponse]
+            } finally {
+                running = false
+                isSearchBarEnabled.value = multipleIps.isEmpty()
             }
         }
     }
-    val testText = remember { mutableStateOf("") }
-    val copyHistory = remember { mutableStateOf("") }
 
-
-
+    selectedRtt?.let { rtt ->
+        AlertDialog(
+            containerColor = backgroundColor.value,
+            onDismissRequest = { selectedRtt = null },
+            title = { Text(rtt, color = resultPingColor.value) },
+            text = { Text(ui[UiText.RttExplanation], color = genericTextColor.value) },
+            confirmButton = {
+                Button(
+                    onClick = { selectedRtt = null },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = buttonEnabledColor.value,
+                        contentColor = buttonTextColor.value
+                    )
+                ) { Text(ui[UiText.Ok]) }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -808,91 +811,6 @@ internal fun MainColumn(
         //Top Bar
 
         Spacer(modifier = Modifier.height(8.dp))
-        //Run button
-        if (isButtonClicked.value) {
-            isButtonClicked.value = false
-            isSearchBarEnabled.value = false
-            keyboardController?.hide()
-            clearData(
-                multipleIps = multipleIps,
-                nativePingCheckErrorText = nativePingCheckErrorText,
-                singleHopCursor = singleHopCursor,
-                gridDataList = gridDataList, insertErrorText = insertErrorText,
-                testAPIText = testText, preferredAPIIp = preferredAPIIp,
-                apiDNSList = apiDNSList, preferredAPIIpPOW = preferredAPIIpPOW,
-                apiDNSListPOW = apiDNSListPOW,
-                apiToken = apiToken,
-                traceMapThreadsMapList = traceMapThreadsMapList,
-                traceMapURL = traceMapURL, isAPIFinished = isAPIFinished,
-                copyHistory = copyHistory
-            )
-            trHandler.testNativePing(
-                v4Status = isNativePing4Available,
-                v6Status = isNativePing6Available, errorText = nativePingCheckErrorText
-            )
-            trHandler.InsertHandler(
-                threadMutex = threadMutex,
-                tracerouteThreadsIntList = tracerouteThreadsIntList,
-                insertion = searchText,
-                insertErrorText = insertErrorText,
-                gridDataList = gridDataList,
-                scope = coroutineScope,
-                maxTTL = maxTraceTTL, count = traceCount, timeout = traceTimeout,
-                multipleIps = multipleIps,
-                tracerouteDNSServer = tracerouteDNSServer, context = context,
-                isDNSInProgress = isDNSInProgress,
-                testAPIText = testText,
-                currentDOHServer = currentDOHServer,
-                currentDNSMode = currentDNSMode,
-                isTraceMapEnabled = isTraceMapEnabled,
-                traceMapURL = traceMapURL,
-                preferredAPIIp = preferredAPIIp,
-                apiHostName = apiHostName,
-                traceMapThreadsMapList = traceMapThreadsMapList,
-                isSearchBarEnabled = isSearchBarEnabled,
-                isAPIFinished = isAPIFinished,
-                apiToken = apiToken,
-                apiV4 = apiV4,
-                currentLanguage = currentLanguage,
-                apiDNSList = apiDNSList,
-                apiDNSListPOW = apiDNSListPOW,
-                apiDNSName = apiDNSName,
-                apiDNSNamePOW = apiDNSNamePOW,
-                apiHostNamePOW = apiHostNamePOW,
-                preferredAPIIpPOW = preferredAPIIpPOW
-            )
-            CheckThreadsStatus(
-                scope = coroutineScope,
-                mutex = threadMutex,
-                tracerouteThreadsIntList = tracerouteThreadsIntList,
-                isDNSInProgress = isDNSInProgress,
-                isSearchBarEnabled = isSearchBarEnabled,
-                multipleIps = multipleIps,
-                currentDomain = currentDomain,
-//                insertErrorText = insertErrorText,
-                searchText = searchText,
-                copyHistory = copyHistory,
-                historyDao = historyDao,
-                db = db
-            )
-            isScrollToFirstLineTriggered.value = true
-        }
-        //Compare singleHopCursor with current value
-
-        trHandler.EachHopHandler(
-            threadMutex = threadMutex,
-            tracerouteThreadsIntList = tracerouteThreadsIntList,
-            singleHopCursor = singleHopCursor,
-            gridDataList = gridDataList,
-            scope = coroutineScope,
-            count = traceCount,
-
-            timeout = traceTimeout,
-            tracerouteDNSServer = tracerouteDNSServer,
-            //testAPIText = testText,
-            currentDNSMode = currentDNSMode,
-            currentDOHServer = currentDOHServer
-        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -901,7 +819,7 @@ internal fun MainColumn(
                 ui = ui,
                 onSearchResults = searchText,
                 modifier = Modifier.weight(1f),
-                isButtonClicked = isButtonClicked,
+                onRun = { runTrace(searchText.value) },
                 isSearchBarEnabled = isSearchBarEnabled,
                 borderColor = borderColor,
                 backgroundColor = backgroundColor,
@@ -953,7 +871,7 @@ internal fun MainColumn(
             Button(
                 modifier = Modifier.alignByBaseline(),
                 enabled = isSearchBarEnabled.value,
-                onClick = { isButtonClicked.value = true },
+                onClick = { runTrace(searchText.value) },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isSearchBarEnabled.value) buttonEnabledColor.value else buttonDisabledColor.value,
                     contentColor = buttonTextColor.value,
@@ -966,7 +884,7 @@ internal fun MainColumn(
             }
 
         }
-        if (!isSearchBarEnabled.value && tracerouteThreadsIntList.any { it != 0 }) {
+        if (running) {
             Spacer(modifier = Modifier.height(20.dp))
             CircularProgressIndicator(
                 color = genericTextColor.value,
@@ -993,16 +911,9 @@ internal fun MainColumn(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            if (traceMapURL.value != "" && Patterns.WEB_URL.matcher(traceMapURL.value).matches()) {
+            result?.mapUrl?.let { mapUrl ->
                 Button(
-                    onClick = {
-                        context.startActivity(
-                            Intent(
-                                Intent.ACTION_VIEW,
-                                traceMapURL.value.toUri()
-                            )
-                        )
-                    },
+                    onClick = { openMap(context, mapUrl) },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = buttonEnabledColor.value,
                         contentColor = buttonTextColor.value,
@@ -1014,23 +925,12 @@ internal fun MainColumn(
                 }
             }
             Spacer(modifier = Modifier.width(8.dp))
-            if (tracerouteThreadsIntList.all { it == 0 }) {
-                copyHistory.value = gridDataList.joinToString(separator = "\n") { layer ->
-                    if (layer[0][0].value != "") {
-                        layer.joinToString(separator = "\n") { row ->
-                            row.joinToString(separator = ", ") { cell ->
-                                cell.value
-                            }
-                        }
-                    } else {
-                        ""
-                    }
-                }.trim()
+            result?.let { completed ->
                 Button(
                     onClick = {
                         copyText(
                             UiText.CopyResult,
-                            ui.traceResult(searchText.value, currentDomain.value, copyHistory.value)
+                            ui.traceResult(completed.ip, completed.domain, completed.history)
                         )
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1044,31 +944,8 @@ internal fun MainColumn(
                 }
             }
         }
-        //test text
 
-//        val testtest: MutableList<Int> = tracerouteThreadsIntList.toMutableStateList()
-//        Text(text = testtest.toList().toString(), color = genericTextColor.value)
-        //test button
-//        Button(onClick = {
-//            gridDataList[0][0][0].value = "1"
-//            gridDataList[0][0][1].value = "114.51.41.91"
-//            gridDataList[0][0][2].value = "AS114514"
-//            gridDataList[0][0][3].value = "[EXAMPLE-peers]"
-//            gridDataList[0][1][0].value = "United States example.com"
-//            gridDataList[0][2][0].value = "123.example.com"
-//            gridDataList[0][2][1].value = " 123.45 ms / 234.56 ms / 345.67 ms"
-//
-//        }) {
-//            Text("Update")
-//        }
-        //Select an ip and change
-        if (multipleIps.isNotEmpty() && tracerouteThreadsIntList.none { it != 0 }) {
-            //Fix crash caused by potential duplicated IPs
-            val uniqueItems = multipleIps.distinctBy { it.value.trim() }
-            if (uniqueItems.size != multipleIps.size) {
-                multipleIps.clear()
-                multipleIps.addAll(uniqueItems)
-            }
+        if (multipleIps.isNotEmpty() && !running) {
             LazyColumn(
                 modifier = Modifier
                     .border(1.dp, borderColor.value)
@@ -1076,16 +953,10 @@ internal fun MainColumn(
             ) {
                 itemsIndexed(
                     items = multipleIps,
-                    key = { _, item -> item.value }) { _, multipleIPItem ->
+                    key = { _, item -> item }) { _, multipleIPItem ->
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                         Button(
-                            onClick = {
-                                currentDomain.value = searchText.value
-                                searchText.value = multipleIPItem.value
-                                multipleIps.clear()
-                                isButtonClicked.value = true
-
-                            },
+                            onClick = { runTrace(multipleIPItem, domain = searchText.value) },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = buttonEnabledColor.value,
                                 contentColor = buttonTextColor.value,
@@ -1093,7 +964,7 @@ internal fun MainColumn(
                                 disabledContentColor = disabledContentColor.value
                             )
                         ) {
-                            Text(multipleIPItem.value)
+                            Text(multipleIPItem)
                         }
                     }
                 }
@@ -1109,32 +980,21 @@ internal fun MainColumn(
             itemsIndexed(items = gridDataList) { _, gridDataListItem ->
                 //for ((gridDataListItemIndex, gridDataListItem) in gridDataList.withIndex()) {
                 for ([gridDataIndex, gridDataItem] in gridDataListItem.withIndex()) {
-                    val arrangementForOneColumn =
-                        remember { mutableStateOf(Arrangement.SpaceBetween) }
-                    if (gridDataItem.size == 1) {
-                        arrangementForOneColumn.value = Arrangement.Center
-                    }
-                    //Spacer(modifier = Modifier.height(8.dp))
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = arrangementForOneColumn.value,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = if (gridDataItem.size == 1) {
+                            Arrangement.Center
+                        } else Arrangement.SpaceBetween,
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
                         for ([colIndex, item] in gridDataItem.withIndex()) {
-//                            var uGridIndex = remember { mutableIntStateOf(
-//                                gridDataListItemIndex*100+gridDataIndex*10+colIndex) }
-                            val colorForSpecialUse = remember {
-                                mutableStateOf(genericTextColor.value)
-                            }
-                            colorForSpecialUse.value = genericTextColor.value
-                            if (gridDataIndex == 0 && colIndex == 0) {
-                                colorForSpecialUse.value = resultSNColor.value
-                            }
-                            if (gridDataIndex == 0 && (colIndex == 2 || colIndex == 3)) {
-                                colorForSpecialUse.value = resultASColor.value
-                            }
-                            if (gridDataIndex == 2 && (colIndex == 1)) {
-                                colorForSpecialUse.value = resultPingColor.value
+                            val isRtt = gridDataIndex == 2 && colIndex == 1
+                            val isTtl = gridDataIndex == 0 && colIndex == 0
+                            val cellColor = when {
+                                isTtl -> resultSNColor.value
+                                gridDataIndex == 0 && colIndex in 2..3 -> resultASColor.value
+                                isRtt -> resultPingColor.value
+                                else -> genericTextColor.value
                             }
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -1151,7 +1011,9 @@ internal fun MainColumn(
                                             },
                                             onTap = {
                                                 if (item.value != "*" && item.value != "") {
-                                                    if (!(gridDataIndex == 0 && colIndex == 0) && !(gridDataIndex == 2 && colIndex == 1)) {
+                                                    if (isRtt) {
+                                                        selectedRtt = item.value
+                                                    } else if (!isTtl) {
                                                         val tapURL =
                                                             "https://bgp.tools/search?q=" + item.value
                                                         context.startActivity(
@@ -1169,7 +1031,7 @@ internal fun MainColumn(
                                 ) {
                                 Text(
                                     text = item.value,
-                                    style = TextStyle(color = colorForSpecialUse.value)
+                                    style = TextStyle(color = cellColor)
                                 )
 
                             }
@@ -1202,7 +1064,7 @@ internal fun SearchBar(
     modifier: Modifier = Modifier,
     onSearchResults: MutableState<String>,
     isSearchBarEnabled: MutableState<Boolean>,
-    isButtonClicked: MutableState<Boolean>,
+    onRun: () -> Unit,
     borderColor: MutableState<Color>,
     backgroundColor: MutableState<Color>,
     genericTextColor: MutableState<Color>,
@@ -1217,7 +1079,7 @@ internal fun SearchBar(
         keyboardActions = KeyboardActions(
             onDone = {
                 if (isSearchBarEnabled.value) {
-                    isButtonClicked.value = true
+                    onRun()
                 }
                 keyboardController?.hide()
             }
@@ -1228,12 +1090,9 @@ internal fun SearchBar(
         //search bar can only be clicked again if everything is done
         onValueChange = {
             if (isSearchBarEnabled.value) {
-                onSearchResults.value = it
-                val regex = """.*://?([^/]+)""".toRegex()
-                val matchResult = regex.find(onSearchResults.value)
-                onSearchResults.value = matchResult?.groups?.get(1)?.value ?: onSearchResults.value
-                onSearchResults.value = onSearchResults.value.replace("\n", "").trim()
-
+                val pasted = it.length > onSearchResults.value.length + 1
+                val text = it.trim()
+                onSearchResults.value = if (pasted) traceHost(text) ?: text else text
             }
         },
         leadingIcon = {
