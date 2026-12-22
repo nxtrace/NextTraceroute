@@ -38,6 +38,7 @@ The "Compose Color Picker" library is licensed under the MIT License.
 package com.surfaceocean.nexttraceroute
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -121,8 +122,6 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.room.withTransaction
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import com.surfaceocean.nexttraceroute.ui.theme.NextTracerouteTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -131,9 +130,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 
-private const val DEFAULT_API_HOST = "api.nxtrace.org"
 private const val LEGACY_API_HOST = "origin-fallback.nxtrace.org"
 
 private fun Map<String, Any>.apiAddress(key: String): String {
@@ -188,6 +185,7 @@ class MainActivity : ComponentActivity() {
                     val apiDNSNamePOW = remember { mutableStateOf(DEFAULT_API_HOST) }
                     val apiHostName = remember { mutableStateOf(DEFAULT_API_HOST) }
                     val apiDNSName = remember { mutableStateOf(DEFAULT_API_HOST) }
+                    val apiV4 = remember { mutableStateOf(ApiV4Settings()) }
                     val lastBackPress = remember { mutableLongStateOf(0L) }
                     val listState = rememberLazyListState()
                     val isScrollToFirstLineTriggered = remember { mutableStateOf(false) }
@@ -200,56 +198,46 @@ class MainActivity : ComponentActivity() {
                     // Resolve the saved language before showing any app text.
                     LaunchedEffect(Unit) {
                         try {
-                            val file = File(context.filesDir, "settings.json")
-                            if (file.exists()) {
-                                val settingsMap = withContext(Dispatchers.IO) {
-                                    val mapType = object : TypeToken<Map<String, Any>>() {}.type
-                                    file.bufferedReader()
-                                        .use { Gson().fromJson<Map<String, Any>>(it, mapType) }
-                                }
-                                if (settingsMap != null) {
-                                    uiLanguage.value = UiLanguage.resolve(settingsMap["uiLanguage"])
-                                    currentLanguage.value =
-                                        settingsMap["currentLanguage"] as? String ?: "Default"
-                                    apiHostNamePOW.value = settingsMap.apiAddress("apiHostNamePOW")
-                                    apiDNSNamePOW.value = settingsMap.apiAddress("apiDNSNamePOW")
-                                    apiHostName.value = settingsMap.apiAddress("apiHostName")
-                                    apiDNSName.value = settingsMap.apiAddress("apiDNSName")
-                                    isTraceMapEnabled.value =
-                                        settingsMap["isTraceMapEnabled"] as Boolean
-                                    maxTraceTTL.intValue =
-                                        (settingsMap["maxTraceTTL"] as String).toInt()
-                                    traceTimeout.value = settingsMap["traceTimeout"] as String
-                                    traceCount.value = settingsMap["traceCount"] as String
-                                    currentDNSMode.value = settingsMap["currentDNSMode"] as String
-                                    tracerouteDNSServer.value =
-                                        settingsMap["tracerouteDNSServer"] as String
-                                    currentDOHServer.value =
-                                        settingsMap["currentDOHServer"] as String
-                                    borderColor.value =
-                                        Color((settingsMap["borderColor"] as Double).toInt())
-                                    disabledContentColor.value =
-                                        Color((settingsMap["disabledContentColor"] as Double).toInt())
-                                    backgroundColor.value =
-                                        Color((settingsMap["backgroundColor"] as Double).toInt())
-                                    genericTextColor.value =
-                                        Color((settingsMap["genericTextColor"] as Double).toInt())
-                                    navigationIconColor.value =
-                                        Color((settingsMap["navigationIconColor"] as Double).toInt())
-                                    buttonEnabledColor.value =
-                                        Color((settingsMap["buttonEnabledColor"] as Double).toInt())
-                                    buttonDisabledColor.value =
-                                        Color((settingsMap["buttonDisabledColor"] as Double).toInt())
-                                    buttonTextColor.value =
-                                        Color((settingsMap["buttonTextColor"] as Double).toInt())
-                                    resultSNColor.value =
-                                        Color((settingsMap["resultSNColor"] as Double).toInt())
-                                    resultASColor.value =
-                                        Color((settingsMap["resultASColor"] as Double).toInt())
-                                    resultPingColor.value =
-                                        Color((settingsMap["resultPingColor"] as Double).toInt())
-                                }
+                            val settings = withContext(Dispatchers.IO) { context.readSettings() }
+                            uiLanguage.value = UiLanguage.resolve(settings["uiLanguage"])
+                            apiV4.value = ApiV4Settings.from(settings)
+                            apiHostNamePOW.value = settings.apiAddress("apiHostNamePOW")
+                            apiDNSNamePOW.value = settings.apiAddress("apiDNSNamePOW")
+                            apiHostName.value = settings.apiAddress("apiHostName")
+                            apiDNSName.value = settings.apiAddress("apiDNSName")
+                            (settings["currentLanguage"] as? String)?.let {
+                                currentLanguage.value = it
                             }
+                            (settings["isTraceMapEnabled"] as? Boolean)?.let {
+                                isTraceMapEnabled.value = it
+                            }
+                            (settings["maxTraceTTL"] as? String)?.toIntOrNull()
+                                ?.let { maxTraceTTL.intValue = it }
+                            (settings["traceTimeout"] as? String)?.let { traceTimeout.value = it }
+                            (settings["traceCount"] as? String)?.let { traceCount.value = it }
+                            (settings["currentDNSMode"] as? String)?.let {
+                                currentDNSMode.value = it
+                            }
+                            (settings["tracerouteDNSServer"] as? String)?.let {
+                                tracerouteDNSServer.value = it
+                            }
+                            (settings["currentDOHServer"] as? String)?.let {
+                                currentDOHServer.value = it
+                            }
+                            fun restoreColor(key: String, state: MutableState<Color>) {
+                                (settings[key] as? Number)?.let { state.value = Color(it.toInt()) }
+                            }
+                            restoreColor("borderColor", borderColor)
+                            restoreColor("disabledContentColor", disabledContentColor)
+                            restoreColor("backgroundColor", backgroundColor)
+                            restoreColor("genericTextColor", genericTextColor)
+                            restoreColor("navigationIconColor", navigationIconColor)
+                            restoreColor("buttonEnabledColor", buttonEnabledColor)
+                            restoreColor("buttonDisabledColor", buttonDisabledColor)
+                            restoreColor("buttonTextColor", buttonTextColor)
+                            restoreColor("resultSNColor", resultSNColor)
+                            restoreColor("resultASColor", resultASColor)
+                            restoreColor("resultPingColor", resultPingColor)
                         } catch (e: Exception) {
                             Log.e("readSettingsHandler", "Failed to read settings", e)
                         } finally {
@@ -303,6 +291,7 @@ class MainActivity : ComponentActivity() {
                                     apiDNSNamePOW = apiDNSNamePOW,
                                     apiHostName = apiHostName,
                                     apiDNSName = apiDNSName,
+                                    apiV4 = apiV4,
                                     currentDOHServer = currentDOHServer,
                                     currentDNSMode = currentDNSMode,
                                     borderColor = borderColor,
@@ -343,6 +332,7 @@ class MainActivity : ComponentActivity() {
                             "main" -> {
                                 MyTopAppBar(
                                     ui = ui,
+                                    apiHostName = apiHostName.value,
                                     currentPage = currentPage,
                                     isSearchBarEnabled = isSearchBarEnabled,
                                     context = context,
@@ -365,6 +355,7 @@ class MainActivity : ComponentActivity() {
                                     apiDNSNamePOW = apiDNSNamePOW,
                                     apiHostName = apiHostName,
                                     apiDNSName = apiDNSName,
+                                    apiV4 = apiV4.value,
                                     context = context,
                                     currentDOHServer = currentDOHServer,
                                     currentDNSMode = currentDNSMode,
@@ -483,6 +474,7 @@ internal fun AboutPage(
 @Composable
 internal fun MyTopAppBar(
     ui: UiStrings,
+    apiHostName: String,
     modifier: Modifier = Modifier,
     currentPage: MutableState<String>,
     isSearchBarEnabled: MutableState<Boolean>,
@@ -558,6 +550,18 @@ internal fun MyTopAppBar(
                         currentPage.value = "history"
                     },
                     enabled = isSearchBarEnabled.value
+                )
+                DropdownMenuItem(
+                    text = { Text(ui[UiText.GetApiV4Token], color = genericTextColor.value) },
+                    onClick = {
+                        showMenu = false
+                        val tokenUrl = apiV4TokenUrl(apiHostName)
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, tokenUrl.toUri()))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, tokenUrl, Toast.LENGTH_LONG).show()
+                        }
+                    }
                 )
                 DropdownMenuItem(
                     modifier = Modifier.background(backgroundColor.value),
@@ -719,6 +723,7 @@ internal fun MainColumn(
     traceCount: MutableState<String>, tracerouteDNSServer: MutableState<String>,
     apiHostNamePOW: MutableState<String>, apiDNSNamePOW: MutableState<String>,
     apiHostName: MutableState<String>, apiDNSName: MutableState<String>,
+    apiV4: ApiV4Settings,
     context: Context, isSearchBarEnabled: MutableState<Boolean>,
     currentDOHServer: MutableState<String>,
     currentDNSMode: MutableState<String>, listState: LazyListState,
@@ -847,6 +852,7 @@ internal fun MainColumn(
                 isSearchBarEnabled = isSearchBarEnabled,
                 isAPIFinished = isAPIFinished,
                 apiToken = apiToken,
+                apiV4 = apiV4,
                 currentLanguage = currentLanguage,
                 apiDNSList = apiDNSList,
                 apiDNSListPOW = apiDNSListPOW,

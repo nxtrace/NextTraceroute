@@ -44,21 +44,26 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
-import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import inet.ipaddr.AddressStringException
 import inet.ipaddr.IPAddress
 import inet.ipaddr.IPAddressString
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -69,17 +74,22 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.xbill.DNS.AAAARecord
 import org.xbill.DNS.ARecord
+import org.xbill.DNS.Address
 import org.xbill.DNS.CNAMERecord
+import org.xbill.DNS.Cache
 import org.xbill.DNS.DClass
 import org.xbill.DNS.Lookup
 import org.xbill.DNS.PTRRecord
 import org.xbill.DNS.SimpleResolver
 import org.xbill.DNS.Type
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.math.BigInteger
 import java.net.InetAddress
-import java.util.Locale
+import java.net.UnknownHostException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 import kotlin.random.Random
@@ -140,6 +150,19 @@ val RESERVED_IPV6_CIDR = mapOf(
     "fc00::/7" to "RFC4193"
 )
 
+
+// OkHttp also calls this for redirect targets. Only the configured API host
+// should use the address override or the IP chosen by the connection probe.
+private fun Dns.forApiHost(host: String, addresses: () -> List<String>) = Dns { requestedHost ->
+    val name = requestedHost.removeSuffix(".")
+    when {
+        name.equals(host.removeSuffix("."), ignoreCase = true) ->
+            addresses().map { Address.getByAddress(it) }
+
+        Address.isDottedQuad(name) || ':' in name -> listOf(Address.getByAddress(name))
+        else -> lookup(name)
+    }.ifEmpty { throw UnknownHostException(requestedHost) }
+}
 
 internal class TracerouteHandler(private val ui: UiStrings) {
 
@@ -284,10 +307,10 @@ internal class TracerouteHandler(private val ui: UiStrings) {
         scope: CoroutineScope,
         apiHostName: MutableState<String>,
         preferredAPIIp: MutableState<String>,
+        apiDns: Dns,
         apiToken: MutableState<String>,
         gridDataList: MutableList<MutableList<MutableList<MutableState<String>>>>,
-        currentLanguage: MutableState<String>,
-        traceMapThreadsMapList: MutableList<List<MutableMap<String, Any?>>>,
+        recordHop: (Int, String, HopGeo) -> Unit,
         insertion: MutableState<String>, //testAPIText: MutableState<String>,
         isAPIFinished: MutableState<Boolean>,
     ) {
@@ -328,20 +351,14 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                 var maxReconnects = 5
                 while (maxReconnects > 0) {
                     try {
-                        val currentLocale = Locale.getDefault()
-                        val isChinese = currentLocale.language.startsWith("zh")
-                        var jsonData: JsonObject
-                        val customDns =
-                            Dns { InetAddress.getAllByName(preferredAPIIp.value).toList() }
                         val client = OkHttpClient.Builder()
                             .connectTimeout(5, TimeUnit.SECONDS)
                             .readTimeout(5, TimeUnit.SECONDS)
                             .writeTimeout(5, TimeUnit.SECONDS)
                             .pingInterval(5, TimeUnit.SECONDS)
-                            .dns(customDns)
+                            .dns(apiDns)
                             .build()
                         val getAPIHeaders = mapOf(
-                            "Host" to apiHostName.value,
                             "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
                             "Authorization" to "Bearer " + apiToken.value,
                         )
@@ -355,79 +372,12 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                         val webSocketListener = object : WebSocketListener() {
                             override fun onMessage(webSocket: WebSocket, text: String) {
                                 if (text != "" && wsTempDataMap["currentIP"] != "" && wsTempDataMap["currentIndex"] != 114514) {
-                                    jsonData = JsonParser.parseString(text).asJsonObject
-                                    if ((currentLanguage.value == "Default" && isChinese) || currentLanguage.value == "zh") {
-                                        val asNumberData =
-                                            jsonData.getAsJsonPrimitive("asnumber").asString
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][0][2].value =
-                                            if (asNumberData.isNullOrEmpty()) "*" else "AS$asNumberData"
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][0][3].value =
-                                            jsonData.getAsJsonPrimitive("whois").asString.takeUnless { it.isNullOrEmpty() }
-                                                ?: "*"
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][1][0].value =
-                                            (jsonData.getAsJsonPrimitive("country").asString + " " +
-                                                    jsonData.getAsJsonPrimitive("prov").asString + " " +
-                                                    jsonData.getAsJsonPrimitive("city").asString + " " +
-                                                    jsonData.getAsJsonPrimitive("domain").asString).takeUnless { it.isEmpty() }
-                                                ?: "*"
-
-                                    } else {
-                                        val asNumberData =
-                                            jsonData.getAsJsonPrimitive("asnumber").asString
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][0][2].value =
-                                            if (asNumberData.isNullOrEmpty()) "*" else "AS$asNumberData"
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][0][3].value =
-                                            jsonData.getAsJsonPrimitive("whois").asString.takeUnless { it.isNullOrEmpty() }
-                                                ?: "*"
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][1][0].value =
-                                            (jsonData.getAsJsonPrimitive("country_en").asString + " " +
-                                                    jsonData.getAsJsonPrimitive("prov_en").asString + " " +
-                                                    jsonData.getAsJsonPrimitive("city_en").asString + " " +
-                                                    jsonData.getAsJsonPrimitive("domain").asString).takeUnless { it.isEmpty() }
-                                                ?: "*"
-                                    }
-                                    val mapTraceSingleData = mutableMapOf(
-                                        "Success" to true,
-                                        "Address" to mapOf(
-                                            "IP" to wsTempDataMap["currentIP"].toString(),
-                                            "zone" to ""
-                                        ),
-                                        "Hostname" to "",
-                                        "TTL" to (wsTempDataMap["currentIndex"] as Int) + 1,
-                                        //"RTT" to 114514,
-                                        "Error" to null,
-                                        "Geo" to mutableMapOf(
-                                            "ip" to "",
-                                            "asnumber" to jsonData.getAsJsonPrimitive("asnumber").asString,
-                                            "country" to jsonData.getAsJsonPrimitive("country").asString,
-                                            "country_en" to jsonData.getAsJsonPrimitive("country_en").asString,
-                                            "prov" to jsonData.getAsJsonPrimitive("prov").asString,
-                                            "prov_en" to jsonData.getAsJsonPrimitive("prov_en").asString,
-                                            "city" to jsonData.getAsJsonPrimitive("city").asString,
-                                            "city_en" to jsonData.getAsJsonPrimitive("city_en").asString,
-                                            "district" to "",
-                                            "owner" to jsonData.getAsJsonPrimitive("owner").asString,
-                                            "isp" to jsonData.getAsJsonPrimitive("isp").asString,
-                                            "domain" to jsonData.getAsJsonPrimitive("domain").asString,
-                                            "whois" to jsonData.getAsJsonPrimitive("whois").asString,
-                                            "lat" to (if (jsonData.getAsJsonPrimitive("lat").asDouble == 0.0) {
-                                                0
-                                            } else {
-                                                jsonData.getAsJsonPrimitive("lat").asDouble
-                                            }),
-                                            "lng" to (if (jsonData.getAsJsonPrimitive("lng").asDouble == 0.0) {
-                                                0
-                                            } else {
-                                                jsonData.getAsJsonPrimitive("lng").asDouble
-                                            }),
-                                            "prefix" to "",
-                                            "router" to mapOf<Any, Any>(),
-                                            "source" to ""
-                                        ),
-                                        "Lang" to "cn",
-                                        "MPLS" to null
+                                    val geo = HopGeo(JsonParser.parseString(text).asJsonObject)
+                                    recordHop(
+                                        wsTempDataMap["currentIndex"] as Int,
+                                        wsTempDataMap["currentIP"] as String,
+                                        geo
                                     )
-                                    traceMapThreadsMapList.add(listOf(mapTraceSingleData))
                                     wsTempDataMap["isApiSuccessful"] = true
                                 }
 
@@ -454,47 +404,11 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                                     if (reservedCIDRReturn == "") {
                                         webSocketReq.send(wsTempDataMap["currentIP"] as String)
                                     } else {
-                                        //Reserved IP
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][0][2].value =
-                                            reservedCIDRReturn
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][0][3].value =
-                                            "*"
-                                        gridDataList[wsTempDataMap["currentIndex"] as Int][1][0].value =
-                                            reservedCIDRReturn
-                                        val mapTraceSingleData = mutableMapOf(
-                                            "Success" to true,
-                                            "Address" to mapOf(
-                                                "IP" to wsTempDataMap["currentIP"].toString(),
-                                                "zone" to ""
-                                            ),
-                                            "Hostname" to "",
-                                            "TTL" to (wsTempDataMap["currentIndex"] as Int) + 1,
-                                            //"RTT" to 114514,
-                                            "Error" to null,
-                                            "Geo" to mutableMapOf(
-                                                "ip" to "",
-                                                "asnumber" to reservedCIDRReturn,
-                                                "country" to "",
-                                                "country_en" to "",
-                                                "prov" to "",
-                                                "prov_en" to "",
-                                                "city" to "",
-                                                "city_en" to "",
-                                                "district" to "",
-                                                "owner" to "",
-                                                "isp" to "",
-                                                "domain" to "",
-                                                "whois" to reservedCIDRReturn,
-                                                "lat" to 0,
-                                                "lng" to 0,
-                                                "prefix" to "",
-                                                "router" to mapOf<Any, Any>(),
-                                                "source" to ""
-                                            ),
-                                            "Lang" to "cn",
-                                            "MPLS" to null
+                                        recordHop(
+                                            index,
+                                            item[0][1].value,
+                                            HopGeo(reserved = reservedCIDRReturn)
                                         )
-                                        traceMapThreadsMapList.add(listOf(mapTraceSingleData))
                                         wsTempDataMap["isApiSuccessful"] = true
 
                                     }
@@ -569,6 +483,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
     @Composable
     fun APIDNSHandler(//testAPIText: MutableState<String>,
         threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>, scope: CoroutineScope,
+        redirectDns: Dns,
         tracerouteDNSServer: MutableState<String>,
         apiHostName: MutableState<String>, apiDNSName: MutableState<String>,
         preferredAPIIp: MutableState<String>, apiDNSList: MutableList<String>,
@@ -632,18 +547,13 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                                 try {
                                     //get first usable ip and test ws
                                     var isRequestSuccessful = false
-                                    val customDns =
-                                        Dns { //return InetAddress.getAllByName("192.168.3.17").toList()
-                                            InetAddress.getAllByName(i).toList()
-                                    }
                                     val client = OkHttpClient.Builder()
                                         .connectTimeout(5, TimeUnit.SECONDS)
                                         .readTimeout(5, TimeUnit.SECONDS)
                                         .writeTimeout(5, TimeUnit.SECONDS)
-                                        .dns(customDns)
+                                        .dns(redirectDns.forApiHost(apiHostName.value) { listOf(i) })
                                         .build()
                                     val getAPIHeaders = mapOf(
-                                        "Host" to apiHostName.value,
                                         "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
                                         "Authorization" to "Bearer " + apiToken.value,
                                     )
@@ -732,6 +642,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
     fun APIPOWHandler(
         testAPIText: MutableState<String>,
         threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>, scope: CoroutineScope,
+        redirectDns: Dns,
         tracerouteDNSServer: MutableState<String>,
         apiHostNamePOW: MutableState<String>, apiDNSNamePOW: MutableState<String>,
         preferredAPIIpPOW: MutableState<String>, apiDNSListPOW: MutableList<String>,
@@ -799,12 +710,8 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                                 }
                                 try {
                                     //get first usable ip and get pow token
-                                    val customDns =
-                                        Dns { //return InetAddress.getAllByName("192.168.3.17").toList()
-                                            InetAddress.getAllByName(i).toList()
-                                    }
                                     val client = OkHttpClient.Builder()
-                                        .dns(customDns)
+                                        .dns(redirectDns.forApiHost(apiHostNamePOW.value) { listOf(i) })
                                         .connectTimeout(5, TimeUnit.SECONDS)
                                         .readTimeout(5, TimeUnit.SECONDS)
                                         .writeTimeout(5, TimeUnit.SECONDS)
@@ -816,7 +723,6 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                                     )
                                     val getPOWHeaders = mapOf(
                                         //"Authorization" to "Bearer ",
-                                        "Host" to apiHostNamePOW.value,
                                         "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME
                                     )
                                     val getPOWURL =
@@ -879,7 +785,6 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                                                         submitPOWMediaType
                                                     )
                                                 val submitPOWHeaders = mapOf(
-                                                    "Host" to apiHostNamePOW.value,
                                                     "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
                                                     "Content-Length" to submitPOWBody.contentLength()
                                                         .toString(),
@@ -981,6 +886,52 @@ internal class TracerouteHandler(private val ui: UiStrings) {
     }
 
 
+    private suspend fun lookupV4Hops(
+        settings: ApiV4Settings,
+        host: String,
+        addresses: List<String>,
+        dns: Dns,
+        grid: List<List<List<MutableState<String>>>>,
+        recordHop: (Int, String, HopGeo) -> Unit,
+        context: Context
+    ) {
+        val resolved = settings.hasToken && withTimeoutOrNull(5_000.milliseconds) {
+            snapshotFlow { addresses.isNotEmpty() }.first { it }
+        } == true
+        var api = if (resolved) {
+            NextTraceApiV4(settings, host, OkHttpClient.Builder().dns(dns).build())
+        } else null
+        for ([index, row] in grid.withIndex()) {
+            val ip = row[0][1].value
+            if (ip.isBlank() || ip == "*") continue
+            val reserved = reservedIPFilter(ip)
+            val geo = if (reserved.isNotEmpty()) {
+                HopGeo(reserved = reserved)
+            } else {
+                try {
+                    api?.lookup(ip)
+                } catch (_: IOException) {
+                    // Stop further requests for this trace, including on 401 and 429.
+                    api = null
+                    null
+                }
+            }
+            if (geo != null) {
+                recordHop(index, ip, geo)
+            } else {
+                row[0][2].value = "*"
+                row[0][3].value = "*"
+                row[1][0].value = "*"
+            }
+        }
+        if (api == null) {
+            withContext(Dispatchers.Main) {
+                val message = ui.format(UiText.ApiV4Unavailable, ui[UiText.GetApiV4Token])
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     @Composable
     fun InsertHandler(
         threadMutex: Mutex,
@@ -1006,6 +957,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
         isSearchBarEnabled: MutableState<Boolean>,
         isAPIFinished: MutableState<Boolean>,
         apiToken: MutableState<String>,
+        apiV4: ApiV4Settings,
         currentLanguage: MutableState<String>,
         apiHostNamePOW: MutableState<String>,
         apiDNSNamePOW: MutableState<String>,
@@ -1162,6 +1114,37 @@ internal class TracerouteHandler(private val ui: UiStrings) {
         }
 
         if (inputType == IPV4_IDENTIFIER || inputType == IPV6_IDENTIFIER) {
+            fun recordHop(index: Int, ip: String, geo: HopGeo) {
+                val row = gridDataList[index]
+                row[0][2].value = geo.asLabel
+                row[0][3].value = geo.whois
+                row[1][0].value = geo.location(currentLanguage.value)
+                traceMapThreadsMapList.add(listOf(geo.mapHop(ip, index + 1)))
+            }
+
+            val v4Addresses = remember { mutableStateListOf<String>() }
+            if (apiV4.enabled && apiV4.hasToken) {
+                // Resolve the configured API address while the native probes are running.
+                ResolveHandler(
+                    threadMutex = Mutex(), tracerouteThreadsIntList = mutableListOf(),
+                    scope = scope, name = apiDNSName.value,
+                    tracerouteDNSServer = tracerouteDNSServer,
+                    multipleIps = v4Addresses, multipleIpStateMode = false,
+                    currentDNSMode = currentDNSMode, currentDOHServer = currentDOHServer
+                )
+            }
+            val redirectDns = Dns { host ->
+                resolveRedirectHost(
+                    host,
+                    scope,
+                    tracerouteDNSServer,
+                    currentDNSMode,
+                    currentDOHServer
+                )
+            }
+            val apiDns = redirectDns.forApiHost(apiHostName.value) {
+                if (apiV4.enabled) v4Addresses.toList() else listOf(preferredAPIIp.value)
+            }
 
             LaunchedEffect(Unit) {
                 scope.launch(Dispatchers.IO) {
@@ -1185,60 +1168,65 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                         gridDataList[lastHopCursor.intValue][0][0].value =
                             (lastHopCursor.intValue + 1).toString()
                     }
-                    threadMutex.withLock {
-                        tracerouteThreadsIntList.indices.forEach { index ->
-                            if (tracerouteThreadsIntList[index] == uniqueID) {
-                                tracerouteThreadsIntList[index] = 0
-                            }
+                    try {
+                        if (apiV4.enabled) {
+                            lookupV4Hops(
+                                apiV4, apiHostName.value, v4Addresses, apiDns,
+                                gridDataList, ::recordHop, context
+                            )
                         }
-                        tracerouteThreadsIntList.add(0)
+                    } finally {
+                        if (apiV4.enabled) isAPIFinished.value = true
+                        threadMutex.withLock {
+                            val index = tracerouteThreadsIntList.indexOf(uniqueID)
+                            if (index >= 0) tracerouteThreadsIntList[index] = 0
+                        }
                     }
 
                 }
             }
 
-            //api handler
-            APIPOWHandler(
-                scope = scope, threadMutex = threadMutex,
-                tracerouteThreadsIntList = tracerouteThreadsIntList,
-                tracerouteDNSServer = tracerouteDNSServer,
-                preferredAPIIpPOW = preferredAPIIpPOW, testAPIText = testAPIText,
-                apiHostNamePOW = apiHostNamePOW,
-                apiDNSNamePOW = apiDNSNamePOW,
-                apiDNSListPOW = apiDNSListPOW,
-                apiToken = apiToken,
-                currentDOHServer = currentDOHServer,
-                currentDNSMode = currentDNSMode
-            )
-            APIDNSHandler(
-                scope = scope, threadMutex = threadMutex,
-                tracerouteThreadsIntList = tracerouteThreadsIntList,
-                tracerouteDNSServer = tracerouteDNSServer,
-                preferredAPIIp = preferredAPIIp, //testAPIText = testText,
-                apiHostName = apiHostName,
-                apiDNSName = apiDNSName,
-                apiDNSList = apiDNSList,
-                apiToken = apiToken,
-                currentDNSMode = currentDNSMode,
-                currentDOHServer = currentDOHServer
-            )
-
-
-            MainWSHandler(
-                threadMutex = threadMutex,
-                tracerouteThreadsIntList = tracerouteThreadsIntList,
-                scope = scope,
-                apiHostName = apiHostName,
-                preferredAPIIp = preferredAPIIp,
-                apiToken = apiToken,
-                gridDataList = gridDataList,
-                currentLanguage = currentLanguage,
-                traceMapThreadsMapList = traceMapThreadsMapList,
-                isAPIFinished = isAPIFinished,
-                insertion = insertion,
-                //testAPIText = testAPIText
-            )
-
+            if (!apiV4.enabled) {
+                APIPOWHandler(
+                    scope = scope, threadMutex = threadMutex,
+                    redirectDns = redirectDns,
+                    tracerouteThreadsIntList = tracerouteThreadsIntList,
+                    tracerouteDNSServer = tracerouteDNSServer,
+                    preferredAPIIpPOW = preferredAPIIpPOW, testAPIText = testAPIText,
+                    apiHostNamePOW = apiHostNamePOW,
+                    apiDNSNamePOW = apiDNSNamePOW,
+                    apiDNSListPOW = apiDNSListPOW,
+                    apiToken = apiToken,
+                    currentDOHServer = currentDOHServer,
+                    currentDNSMode = currentDNSMode
+                )
+                APIDNSHandler(
+                    scope = scope, threadMutex = threadMutex,
+                    redirectDns = redirectDns,
+                    tracerouteThreadsIntList = tracerouteThreadsIntList,
+                    tracerouteDNSServer = tracerouteDNSServer,
+                    preferredAPIIp = preferredAPIIp,
+                    apiHostName = apiHostName,
+                    apiDNSName = apiDNSName,
+                    apiDNSList = apiDNSList,
+                    apiToken = apiToken,
+                    currentDNSMode = currentDNSMode,
+                    currentDOHServer = currentDOHServer
+                )
+                MainWSHandler(
+                    threadMutex = threadMutex,
+                    apiDns = apiDns,
+                    tracerouteThreadsIntList = tracerouteThreadsIntList,
+                    scope = scope,
+                    apiHostName = apiHostName,
+                    preferredAPIIp = preferredAPIIp,
+                    apiToken = apiToken,
+                    gridDataList = gridDataList,
+                    recordHop = ::recordHop,
+                    isAPIFinished = isAPIFinished,
+                    insertion = insertion,
+                )
+            }
 
             //tracemap handler
             if (isTraceMapEnabled.value) {
@@ -1256,7 +1244,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                         }
                         //ggbang
                         //testAPIText.value=traceMapThreadsMapList.size.toString()
-                        if (traceMapThreadsMapList.isEmpty()) {
+                        if (traceMapThreadsMapList.isEmpty() || (apiV4.enabled && v4Addresses.isEmpty())) {
                             threadMutex.withLock {
                                 tracerouteThreadsIntList.indices.forEach { index ->
                                     if (tracerouteThreadsIntList[index] == uniqueID) {
@@ -1281,13 +1269,11 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                         }
                         tempList.sortBy { it[0]["TTL"] as? Int ?: 0 }
                         try {
-                            val customDns =
-                                Dns { InetAddress.getAllByName(preferredAPIIp.value).toList() }
                             val client = OkHttpClient.Builder()
                                 .connectTimeout(5, TimeUnit.SECONDS)
                                 .readTimeout(5, TimeUnit.SECONDS)
                                 .writeTimeout(5, TimeUnit.SECONDS)
-                                .dns(customDns)
+                                .dns(apiDns)
                                 .build()
                             val submitTraceMapList = mapOf(
                                 "Hops" to tempList,
@@ -1300,7 +1286,6 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                             val submitTraceMapBody =
                                 submitTraceMapJson.toRequestBody(submitTraceMapType)
                             val submitTraceMapHeaders = mapOf(
-                                "Host" to apiHostName.value,
                                 "User-Agent" to "NextTrace v5.1.4/linux/android NextTracerouteAndroid/" + BuildConfig.VERSION_NAME,
                                 "Content-Length" to submitTraceMapBody.contentLength().toString(),
                                 "Content-Type" to "application/json"
@@ -1355,6 +1340,41 @@ internal class TracerouteHandler(private val ui: UiStrings) {
 
     }
 
+    // Use the same resolver as a trace target, with a separate client for DoH.
+    private fun resolveRedirectHost(
+        host: String,
+        scope: CoroutineScope,
+        tracerouteDNSServer: MutableState<String>,
+        currentDNSMode: MutableState<String>,
+        currentDOHServer: MutableState<String>
+    ): List<InetAddress> {
+        val addresses = CopyOnWriteArrayList<String>()
+        val jobs = startDnsQueries(
+            threadMutex = Mutex(),
+            tracerouteThreadsIntList = mutableListOf(),
+            scope = scope,
+            name = host,
+            tracerouteDNSServer = tracerouteDNSServer,
+            multipleIpsState = mutableListOf(),
+            multipleIps = addresses,
+            multipleIpStateMode = false,
+            currentDOHServer = currentDOHServer,
+            currentDNSMode = currentDNSMode
+        )
+        // OkHttp's DNS callback is synchronous. Keep the wait within the v4 call timeout.
+        val completed = CountDownLatch(jobs.size)
+        jobs.forEach { job -> job.invokeOnCompletion { completed.countDown() } }
+        try {
+            completed.await(3, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw UnknownHostException(host)
+        } finally {
+            jobs.forEach { it.cancel() }
+        }
+        return addresses.distinct().map { Address.getByAddress(it) }
+    }
+
     @Composable
     fun ResolveHandler(
         threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>,
@@ -1381,6 +1401,31 @@ internal class TracerouteHandler(private val ui: UiStrings) {
         }
 
         LaunchedEffect(Unit) {
+            startDnsQueries(
+                threadMutex, tracerouteThreadsIntList, scope, name, tracerouteDNSServer,
+                multipleIpsState, multipleIps, multipleIpStateMode, currentDOHServer, currentDNSMode
+            )
+        }
+    }
+
+    private fun startDnsQueries(
+        threadMutex: Mutex, tracerouteThreadsIntList: MutableList<Int>,
+        scope: CoroutineScope, name: String, tracerouteDNSServer: MutableState<String>,
+        multipleIpsState: MutableList<MutableState<String>>, multipleIps: MutableList<String>,
+        multipleIpStateMode: Boolean, currentDOHServer: MutableState<String>,
+        currentDNSMode: MutableState<String>
+    ): List<Job> {
+        // Keep answers scoped to this lookup so changing servers cannot reuse the old cache.
+        val cache by lazy { Cache() }
+        fun configuredLookup(target: org.xbill.DNS.Name, type: Int) = Lookup(target, type).apply {
+            setCache(cache)
+            setResolver(SimpleResolver(tracerouteDNSServer.value).apply {
+                tcp = currentDNSMode.value == "tcp"
+            })
+        }
+
+        val absoluteName by lazy { org.xbill.DNS.Name.fromString(name, org.xbill.DNS.Name.root) }
+        return listOf(
             scope.launch(Dispatchers.IO) {
                 val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
                 threadMutex.withLock {
@@ -1464,14 +1509,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                     var isARequestSuccessful = false
                     while (maxTriesA >= 0) {
                         try {
-                            val lookupARecords = Lookup(name, Type.A)
-                            val lookupARecordsSimpleResolver =
-                                SimpleResolver(tracerouteDNSServer.value)
-                            lookupARecordsSimpleResolver.tcp = currentDNSMode.value == "tcp"
-                            lookupARecords.setResolver(lookupARecordsSimpleResolver)
-
-
-                            val aRecords = lookupARecords.run()
+                            val aRecords = configuredLookup(absoluteName, Type.A).run()
 
                             if (aRecords != null && aRecords.isNotEmpty()) {
                                 for (r in aRecords) {
@@ -1521,10 +1559,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                     }
                     tracerouteThreadsIntList.add(0)
                 }
-            }
-        }
-
-        LaunchedEffect(Unit) {
+            },
             scope.launch(Dispatchers.IO) {
                 val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
                 threadMutex.withLock {
@@ -1609,14 +1644,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                     var isAAAARequestSuccessful = false
                     while (maxRetriesAAAA >= 0) {
                         try {
-                            val lookupAAAARecords = Lookup(name, Type.AAAA)
-
-                            val lookupAAAARecordsSimpleResolver =
-                                SimpleResolver(tracerouteDNSServer.value)
-                            lookupAAAARecordsSimpleResolver.tcp = currentDNSMode.value == "tcp"
-                            lookupAAAARecords.setResolver(lookupAAAARecordsSimpleResolver)
-
-                            val aAAARecords = lookupAAAARecords.run()
+                            val aAAARecords = configuredLookup(absoluteName, Type.AAAA).run()
                             if (aAAARecords != null && aAAARecords.isNotEmpty()) {
                                 for (r in aAAARecords) {
                                     if (r is AAAARecord) {
@@ -1671,9 +1699,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                     }
                     tracerouteThreadsIntList.add(0)
                 }
-            }
-        }
-        LaunchedEffect(Unit) {
+            },
             scope.launch(Dispatchers.IO) {
                 val uniqueID = Random.nextInt(1, Int.MAX_VALUE)
                 threadMutex.withLock {
@@ -1896,31 +1922,15 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                     var isCNAMERequestSuccessful = false
                     while (maxCNAMERetries >= 0) {
                         try {
-                            val lookupCNAMERecords = Lookup(name, Type.CNAME)
-                            val lookupCNAMERecordsSimpleResolver =
-                                SimpleResolver(tracerouteDNSServer.value)
-                            lookupCNAMERecordsSimpleResolver.tcp = currentDNSMode.value == "tcp"
-                            lookupCNAMERecords.setResolver(lookupCNAMERecordsSimpleResolver)
-
-                            val cNAMERecords = lookupCNAMERecords.run()
+                            val cNAMERecords = configuredLookup(absoluteName, Type.CNAME).run()
                             if (cNAMERecords != null && cNAMERecords.isNotEmpty()) {
                                 for (r in cNAMERecords) {
                                     if (r is CNAMERecord) {
                                         val cNAMERecordOne = r.target
                                         if (cNAMERecordOne != null) {
                                             try {
-                                                val lookupARecordsCNAME =
-                                                    Lookup(cNAMERecordOne, Type.A)
-
-                                                val lookupARecordsCNAMESimpleResolver =
-                                                    SimpleResolver(tracerouteDNSServer.value)
-                                                lookupARecordsCNAMESimpleResolver.tcp =
-                                                    currentDNSMode.value == "tcp"
-                                                lookupARecordsCNAME.setResolver(
-                                                    lookupARecordsCNAMESimpleResolver
-                                                )
-
-                                                val aRecordsCNAME = lookupARecordsCNAME.run()
+                                                val aRecordsCNAME =
+                                                    configuredLookup(cNAMERecordOne, Type.A).run()
                                                 if (aRecordsCNAME != null && aRecordsCNAME.isNotEmpty()) {
                                                     for (s in aRecordsCNAME) {
                                                         if (s is ARecord) {
@@ -1954,18 +1964,11 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                                                 )
                                             }
                                             try {
-                                                val lookupAAAARecordsCNAME =
-                                                    Lookup(cNAMERecordOne, Type.AAAA)
-
-                                                val lookupAAAARecordsCNAMESimpleResolver =
-                                                    SimpleResolver(tracerouteDNSServer.value)
-                                                lookupAAAARecordsCNAMESimpleResolver.tcp =
-                                                    currentDNSMode.value == "tcp"
-                                                lookupAAAARecordsCNAME.setResolver(
-                                                    lookupAAAARecordsCNAMESimpleResolver
-                                                )
-
-                                                val aAAARecordsCNAME = lookupAAAARecordsCNAME.run()
+                                                val aAAARecordsCNAME =
+                                                    configuredLookup(
+                                                        cNAMERecordOne,
+                                                        Type.AAAA
+                                                    ).run()
                                                 if (aAAARecordsCNAME != null && aAAARecordsCNAME.isNotEmpty()) {
                                                     for (t in aAAARecordsCNAME) {
                                                         if (t is AAAARecord) {
@@ -2038,8 +2041,7 @@ internal class TracerouteHandler(private val ui: UiStrings) {
                     tracerouteThreadsIntList.add(0)
                 }
             }
-        }
-
+        )
     }
 
 

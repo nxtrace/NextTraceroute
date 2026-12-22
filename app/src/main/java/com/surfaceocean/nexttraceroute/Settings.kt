@@ -36,6 +36,7 @@ The "Compose Color Picker" library is licensed under the MIT License.
 package com.surfaceocean.nexttraceroute
 
 import android.content.Context
+import android.util.AtomicFile
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -53,6 +54,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -89,14 +91,68 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.util.writeBytes
 import com.godaddy.android.colorpicker.ClassicColorPicker
 import com.godaddy.android.colorpicker.HsvColor
 import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import java.io.IOException
 import kotlin.math.roundToInt
+
+internal const val DEFAULT_API_HOST = "api.nxtrace.org"
+
+// Separate from the short-lived v3 token that is cleared on every trace.
+internal class ApiV4Settings(val enabled: Boolean = false, token: String = DEFAULT_TOKEN) {
+    val token = token.trim().ifEmpty { DEFAULT_TOKEN }
+    val hasToken = this.token != DEFAULT_TOKEN && this.token.all { it in '!'..'~' }
+
+    fun toMap(): Map<String, Any> = mapOf(
+        "isApiV4Enabled" to enabled,
+        "apiV4Token" to token
+    )
+
+    companion object {
+        private const val DEFAULT_TOKEN = "ModifyMe"
+
+        fun from(settings: Map<String, Any>) = ApiV4Settings(
+            enabled = settings["isApiV4Enabled"] as? Boolean ?: false,
+            token = settings["apiV4Token"] as? String ?: DEFAULT_TOKEN
+        )
+    }
+}
+
+private fun Context.settingsFile() = AtomicFile(filesDir.resolve("settings.json"))
+
+private fun Context.saveSettings(settings: Map<String, Any>) {
+    settingsFile().writeBytes(Gson().toJson(settings).toByteArray())
+}
+
+internal fun Context.readSettings(): Map<String, Any> {
+    val file = settingsFile()
+    val settings = if (file.baseFile.exists()) {
+        val type = object : TypeToken<Map<String, Any>>() {}.type
+        file.openRead().bufferedReader().use { Gson().fromJson<Map<String, Any>>(it, type) }
+            .orEmpty()
+    } else {
+        emptyMap()
+    }
+    // Initialize new installs and upgrade existing files without resetting unrelated settings.
+    val initialized = settings + ApiV4Settings.from(settings).toMap()
+    if (initialized != settings) {
+        try {
+            saveSettings(initialized)
+        } catch (e: IOException) {
+            Log.w("readSettingsHandler", "Could not initialize API v4 settings", e)
+        }
+    }
+    return initialized
+}
 
 private enum class ColorOption(
     val settingsKey: String,
@@ -130,6 +186,35 @@ private enum class ColorOption(
     ResultSN("resultSNColor", UiText.ResultSnColor, Color.Yellow, Color.Yellow),
     ResultAS("resultASColor", UiText.ResultAsColor, Color.Green, Color.Green),
     ResultPing("resultPingColor", UiText.ResultPingColor, Color(0xFF00FFFF), Color(0xFF00FFFF))
+}
+
+@Composable
+private fun CheckRow(
+    label: String,
+    checked: Boolean,
+    textColor: Color,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(value = checked, role = Role.Checkbox, onValueChange = onChange),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = textColor)
+        Checkbox(
+            checked = checked,
+            onCheckedChange = null,
+            modifier = Modifier.padding(start = 12.dp),
+            colors = CheckboxDefaults.colors(
+                checkedColor = Color.Green,
+                uncheckedColor = Color.Gray,
+                checkmarkColor = Color.White
+            )
+        )
+    }
 }
 
 @Composable
@@ -189,6 +274,7 @@ internal fun SettingsColumn(
     tracerouteDNSServer: MutableState<String>, currentDOHServer: MutableState<String>,
     apiHostNamePOW: MutableState<String>, apiDNSNamePOW: MutableState<String>,
     apiHostName: MutableState<String>, apiDNSName: MutableState<String>,
+    apiV4: MutableState<ApiV4Settings>,
     borderColor: MutableState<Color>,
     disabledContentColor: MutableState<Color>,
     backgroundColor: MutableState<Color>,
@@ -217,6 +303,8 @@ internal fun SettingsColumn(
         mutableStateOf(currentLanguage.value.takeIf { it in apiLanguages } ?: "Default")
     }
     val enableTraceMapCheckedState = remember { mutableStateOf(true) }
+    var enableApiV4 by remember { mutableStateOf(apiV4.value.enabled) }
+    var apiV4Token by remember { mutableStateOf(apiV4.value.token) }
     val maxHopSliderValue = remember { mutableFloatStateOf(30f) }
     val maxTimeoutSliderValue = remember { mutableFloatStateOf(1f) }
     val maxPacketCountSliderValue = remember { mutableFloatStateOf(5f) }
@@ -243,8 +331,8 @@ internal fun SettingsColumn(
     )
     val powHostNameText = remember { mutableStateOf("") }
     val powDNSNameText = remember { mutableStateOf("") }
-    val apiHostNameText = remember { mutableStateOf("") }
-    val apiDNSNameText = remember { mutableStateOf("") }
+    val apiHostNameText = remember { mutableStateOf(apiHostName.value) }
+    val apiDNSNameText = remember { mutableStateOf(apiDNSName.value) }
 
     // Only publish the draft palette after the settings file has been written.
     val savedColors = mapOf(
@@ -291,8 +379,6 @@ internal fun SettingsColumn(
             dohServersOptions.indexOf(currentDOHServer.value).coerceAtLeast(0)
         powHostNameText.value = apiHostNamePOW.value
         powDNSNameText.value = apiDNSNamePOW.value
-        apiHostNameText.value = apiHostName.value
-        apiDNSNameText.value = apiDNSName.value
     }
     BackHandler {
         currentPage.value = "main"
@@ -382,24 +468,18 @@ internal fun SettingsColumn(
                     errors += ui[UiText.InvalidPowDns]
                 }
 
-                if (trHandler.identifyInput(apiHostNameText.value) == HOSTNAME_IDENTIFIER) {
-                    apiHostName.value = apiHostNameText.value
-                } else {
+                if (trHandler.identifyInput(apiHostNameText.value) != HOSTNAME_IDENTIFIER) {
                     errors += ui[UiText.InvalidApiHost]
                 }
 
-                if (trHandler.identifyInput(apiDNSNameText.value) == IPV4_IDENTIFIER ||
-                    trHandler.identifyInput(apiDNSNameText.value) == IPV6_IDENTIFIER ||
-                    trHandler.identifyInput(apiDNSNameText.value) == HOSTNAME_IDENTIFIER
-                ) {
-                    apiDNSName.value = apiDNSNameText.value
-                } else {
+                if (trHandler.identifyInput(apiDNSNameText.value) == ERROR_IDENTIFIER) {
                     errors += ui[UiText.InvalidApiDns]
                 }
 
                 if (errors.isNotEmpty()) {
                     Toast.makeText(context, errors.joinToString("\n"), Toast.LENGTH_LONG).show()
                 } else {
+                    val v4 = ApiV4Settings(enableApiV4, apiV4Token)
                     val savingSettingsMap = mapOf(
                         "uiLanguage" to selectedUiLanguage.value.tag,
                         "currentLanguage" to selectedApiLanguage.value,
@@ -412,22 +492,24 @@ internal fun SettingsColumn(
                         "currentDOHServer" to currentDOHServer.value,
                         "apiHostNamePOW" to apiHostNamePOW.value,
                         "apiDNSNamePOW" to apiDNSNamePOW.value,
-                        "apiHostName" to apiHostName.value,
-                        "apiDNSName" to apiDNSName.value
-                    ) + palette.map { [option, color] -> option.settingsKey to color.toArgb() }
+                        "apiHostName" to apiHostNameText.value,
+                        "apiDNSName" to apiDNSNameText.value
+                    ) + v4.toMap() + palette.map { [option, color] -> option.settingsKey to color.toArgb() }
                     try {
-                        val gson = Gson()
-                        val jsonString = gson.toJson(savingSettingsMap)
-                        context.openFileOutput("settings.json", Context.MODE_PRIVATE)
-                            .use { outputStream ->
-                                outputStream.write(jsonString.toByteArray())
-                            }
+                        context.saveSettings(savingSettingsMap)
+                        apiHostName.value = apiHostNameText.value
+                        apiDNSName.value = apiDNSNameText.value
+                        apiV4.value = v4
+                        apiV4Token = v4.token
                         savedColors.forEach { [option, state] ->
                             state.value = palette.getValue(option)
                         }
                         uiLanguage.value = selectedUiLanguage.value
                         currentLanguage.value = selectedApiLanguage.value
-                        Toast.makeText(context, ui[UiText.Saved], Toast.LENGTH_LONG).show()
+                        val message = if (v4.enabled && !v4.hasToken) {
+                            ui.format(UiText.ApiV4Unavailable, ui[UiText.GetApiV4Token])
+                        } else ui[UiText.Saved]
+                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                     } catch (e: Exception) {
                         Log.e("SettingSaveHandler", "Failed to save settings", e)
                         Toast.makeText(context, ui[UiText.SaveFailed], Toast.LENGTH_LONG).show()
@@ -447,6 +529,24 @@ internal fun SettingsColumn(
             .verticalScroll(scrollState),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        CheckRow(ui[UiText.EnableApiV4], enableApiV4, previewText) { enableApiV4 = it }
+        TextField(
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(ui[UiText.ApiV4Token], color = previewText) },
+            supportingText = {
+                Text(ui.format(UiText.ApiV4TokenHint, apiHostNameText.value), color = previewText)
+            },
+            value = apiV4Token,
+            onValueChange = { apiV4Token = it.trim() },
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Ascii,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Done
+            ),
+            keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
+            colors = fieldColors
+        )
+        HorizontalDivider(color = previewBorder, thickness = 1.dp)
         ChoiceRow(
             label = ui[UiText.UiLanguage],
             options = UiLanguage.entries.associateWith { ui[it.label] },
@@ -463,24 +563,8 @@ internal fun SettingsColumn(
             backgroundColor = previewBackground
         ) { selectedApiLanguage.value = it }
         HorizontalDivider(color = previewBorder, thickness = 1.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 1.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(ui[UiText.EnableTraceMap], color = previewText)
-            Checkbox(
-                checked = enableTraceMapCheckedState.value,
-                onCheckedChange = { enableTraceMapCheckedState.value = it },
-                colors = CheckboxDefaults.colors(
-                    checkedColor = Color.Green,
-                    uncheckedColor = Color.Gray,
-                    checkmarkColor = Color.White
-                )
-            )
-
+        CheckRow(ui[UiText.EnableTraceMap], enableTraceMapCheckedState.value, previewText) {
+            enableTraceMapCheckedState.value = it
         }
         HorizontalDivider(color = previewBorder, thickness = 1.dp)
         Row(

@@ -56,10 +56,12 @@ The following are all the social media and contact methods of the main maintaine
   答：如果显示"Too many requests"就过一会再试，服务器有速率限制。如果没有错误信息就在设置里更换DNS服务器，或把DNS模式改为DoH.
 
 # Example Screenshot
-![example1](./pic/1.png)
-![example2](./pic/2.png)
-![examplesettings](./pic/settings.png)
-![exampleHistory](./pic/history.jpg)
+
+![main_en](./pic/main_en.jpg)
+![main_cn](./pic/main_cn.jpg)
+![settings_en](./pic/settings_en.png)
+![settings_cn](./pic/settings_cn.png)
+![history](./pic/history.jpg)
 
 # LICENSE
 ```
